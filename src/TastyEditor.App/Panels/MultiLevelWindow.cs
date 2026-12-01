@@ -30,14 +30,30 @@ public sealed class MultiLevelWindow : Window
     // key is the loaded .bin without its extension; the search dir is <levelsDir>/multilevels.
     private readonly string? _stageName;
     private readonly string? _multilevelsDir;
+    // Folder holding each stage's sidecar .xml shell (the .bin's own folder) = parent of multilevels;
+    // a stage's playfield bounds (edgeleft/top/right/bottom) live there, so the bounds lane needs it.
+    private readonly string? _levelsDir;
     private readonly Dictionary<string, MultiLevel> _byFile = new(StringComparer.OrdinalIgnoreCase);
     private bool _loadingList;
+
+    // Raised after ApplyBounds writes a stage's shell, so the main window can refresh its on-canvas
+    // level-bounds frame when the stage just edited is the level currently open in the viewport.
+    public Action? BoundsChanged { get; set; }
+
+    // Level-bounds lane (per selected stage). Built by BuildBounds; _loadingBounds suppresses the size
+    // hint re-entrantly while a selection fills the boxes programmatically.
+    private TextBox? _edgeL, _edgeT, _edgeR, _edgeB;
+    private TextBlock? _boundsHint;
+    private Button? _boundsApply;
+    private bool _loadingBounds;
 
     public MultiLevelWindow(string? stageName, string? multilevelsDir)
     {
         _stageName = string.IsNullOrWhiteSpace(stageName) ? null : stageName;
         _multilevelsDir = string.IsNullOrWhiteSpace(multilevelsDir) || !System.IO.Directory.Exists(multilevelsDir)
             ? null : multilevelsDir;
+        // A stage's sidecar shell sits next to its .bin, one level up from the multilevels folder.
+        _levelsDir = _multilevelsDir is not null ? System.IO.Path.GetDirectoryName(_multilevelsDir) : null;
         Title = "Multilevel / Goals editor";
         Width = 960;
         Height = 640;
@@ -56,6 +72,7 @@ public sealed class MultiLevelWindow : Window
             Margin = new Thickness(0, 0, 8, 0),
         };
         BuildGoals(goalPanel);
+        BuildBounds(goalPanel);
 
         _list.SelectionMode = SelectionMode.Single;
         var gv = new GridView();
@@ -66,6 +83,7 @@ public sealed class MultiLevelWindow : Window
         AddCol(gv, "Trigger", "TriggerArea", 70);
         _list.View = gv;
         Theme.StyleList(_list, gv);
+        _list.SelectionChanged += (_, _) => LoadBoundsForSelection();
 
         var ops = new WrapPanel { Margin = new Thickness(0, 6, 0, 6) };
         ops.Children.Add(Button("Add", (_, _) => AddStage()));
@@ -143,6 +161,123 @@ public sealed class MultiLevelWindow : Window
             row.Children.Add(box);
             panel.Children.Add(row);
         }
+    }
+
+    // -------------------------------------------------------- bounds -------
+    // A stage's playfield size is authored in that stage's own sidecar .xml shell, so this lane reads /
+    // writes LevelShell for the selected row (not the multilevel). It is deliberately its own explicit
+    // action so it never rides along with the multilevel Save.
+
+    private void BuildBounds(StackPanel panel)
+    {
+        panel.Children.Add(new TextBlock
+        {
+            Text = "Level bounds",
+            FontWeight = FontWeights.Bold,
+            Margin = new Thickness(0, 14, 0, 2),
+        });
+        panel.Children.Add(new TextBlock
+        {
+            Text = "Selected stage's own level (.xml shell), not the multilevel.",
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.8,
+            Margin = new Thickness(0, 0, 0, 6),
+        });
+        _edgeL = EdgeRow(panel, "Edge left");
+        _edgeT = EdgeRow(panel, "Edge top");
+        _edgeR = EdgeRow(panel, "Edge right");
+        _edgeB = EdgeRow(panel, "Edge bottom");
+        _boundsHint = new TextBlock
+        {
+            Text = "Select a stage to edit its size.",
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.8,
+            Margin = new Thickness(0, 4, 0, 6),
+        };
+        panel.Children.Add(_boundsHint);
+        _boundsApply = Button("Apply to stage file", (_, _) => ApplyBounds());
+        _boundsApply.IsEnabled = false;
+        panel.Children.Add(_boundsApply);
+    }
+
+    private static TextBox EdgeRow(StackPanel panel, string label)
+    {
+        var row = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 2, 0, 2) };
+        var lbl = new TextBlock
+        {
+            Text = label,
+            Width = 90,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            ToolTip = label,
+        };
+        DockPanel.SetDock(lbl, Dock.Left);
+        var box = new TextBox();
+        row.Children.Add(lbl);
+        row.Children.Add(box);
+        panel.Children.Add(row);
+        return box;
+    }
+
+    private void LoadBoundsForSelection()
+    {
+        if (_loadingBounds || _edgeL is null || _boundsHint is null) return;
+        _loadingBounds = true;
+        if (_levelsDir is null)
+        {
+            ClearBounds(); SetBoundsEnabled(false);
+            _boundsHint.Text = "Open a level first — its stage files are located from there.";
+            _loadingBounds = false; return;
+        }
+        if (_list.SelectedItem is not Row r || string.IsNullOrWhiteSpace(r.Name))
+        {
+            ClearBounds(); SetBoundsEnabled(false);
+            _boundsHint.Text = "Select a stage to edit its size.";
+            _loadingBounds = false; return;
+        }
+        string shell = LevelShell.ShellPath(_levelsDir, r.Name);
+        if (LevelShell.TryRead(shell, out var e))
+        {
+            _edgeL!.Text = Fmt(e.Left); _edgeT!.Text = Fmt(e.Top);
+            _edgeR!.Text = Fmt(e.Right); _edgeB!.Text = Fmt(e.Bottom);
+            _boundsHint.Text = $"Size {e.Width:0.#} × {e.Height:0.#}  ·  {System.IO.Path.GetFileName(shell)}";
+            SetBoundsEnabled(true);
+        }
+        else
+        {
+            ClearBounds(); SetBoundsEnabled(false);
+            _boundsHint.Text = System.IO.File.Exists(shell)
+                ? "This stage's shell carries no edge attributes to edit."
+                : $"No shell found for \u201c{r.Name}\u201d \u2014 its .bin may sit elsewhere.";
+        }
+        _loadingBounds = false;
+    }
+
+    private void ApplyBounds()
+    {
+        if (_levelsDir is null || _list.SelectedItem is not Row r || string.IsNullOrWhiteSpace(r.Name)
+            || _edgeL is null || _boundsHint is null) return;
+        if (!TryD(_edgeL.Text, out double l) || !TryD(_edgeT!.Text, out double t)
+            || !TryD(_edgeR!.Text, out double rt) || !TryD(_edgeB!.Text, out double b))
+        { _boundsHint.Text = "All four edges must be numbers."; return; }
+        if (rt <= l || b <= t) { _boundsHint.Text = "Right must exceed left and bottom must exceed top."; return; }
+        string shell = LevelShell.ShellPath(_levelsDir, r.Name);
+        if (LevelShell.TryWrite(shell, new LevelEdges(l, t, rt, b), out string err))
+        {
+            _boundsHint.Text = $"Saved bounds to {System.IO.Path.GetFileName(shell)}  ({rt - l:0.#} \u00d7 {b - t:0.#})";
+            BoundsChanged?.Invoke();
+        }
+        else _boundsHint.Text = err;
+    }
+
+    private void ClearBounds()
+    {
+        _edgeL!.Text = _edgeT!.Text = _edgeR!.Text = _edgeB!.Text = "";
+    }
+
+    private void SetBoundsEnabled(bool on)
+    {
+        if (_boundsApply is not null) _boundsApply.IsEnabled = on;
+        _edgeL!.IsEnabled = _edgeT!.IsEnabled = _edgeR!.IsEnabled = _edgeB!.IsEnabled = on;
     }
 
     // ------------------------------------------------------ stage rows -----
@@ -242,7 +377,7 @@ public sealed class MultiLevelWindow : Window
             InitialDirectory = _multilevelsDir,
         };
         if (dlg.ShowDialog(this) != true) return;
-        LoadFile(dlg.FileName, addToList: true);
+        LoadFile(dlg.FileName, addToList: true, refreshBounds: true);
     }
 
     /// <summary>Scan <see cref="_multilevelsDir"/> for multilevel XMLs that reference the current
@@ -301,7 +436,7 @@ public sealed class MultiLevelWindow : Window
 
     /// <summary>Load a multilevel into the editor from the cache (dropdown picks) or fresh from
     /// disk (manual open), pointing the model at <paramref name="path"/> so Save writes back.</summary>
-    private void LoadFile(string path, bool addToList)
+    private void LoadFile(string path, bool addToList, bool refreshBounds = false)
     {
         try
         {
@@ -313,6 +448,7 @@ public sealed class MultiLevelWindow : Window
             _pathBox.Text = path;
             _ml = ml;
             Populate();
+            if (refreshBounds) BoundsChanged?.Invoke();
             if (addToList && _stageName is not null && ReferencesStage(ml, _stageName))
                 AddToFilteredList(path, ml, select: false);
         }
@@ -371,6 +507,16 @@ public sealed class MultiLevelWindow : Window
         _list.ItemsSource = _rows;
         foreach (var (k, box) in _goalBoxes)
             box.Text = _ml.GetGoal(k) ?? "";
+        // Auto-select a stage so the Level-bounds boxes show that stage's shell values on open instead
+        // of sitting empty until the user clicks a row. Prefer the stage that IS the level open in the
+        // main editor (so the boxes match the viewport); otherwise the first stage. Selecting fires
+        // SelectionChanged -> LoadBoundsForSelection, which fills the boxes from the stage's .xml shell.
+        if (_rows.Count > 0)
+        {
+            Row? hit = _stageName is null ? null
+                : _rows.FirstOrDefault(r => string.Equals(r.Name, _stageName, StringComparison.OrdinalIgnoreCase));
+            _list.SelectedItem = hit ?? _rows[0];
+        }
     }
 
     private Row RowFor(MultiStage st) => new()

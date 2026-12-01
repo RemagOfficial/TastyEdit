@@ -1,8 +1,10 @@
+using System.Globalization;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using TastyEditor.App.Assets;
+using TastyEditor.Core.Levels;
 using TastyEditor.Core.Render;
 
 namespace TastyEditor.App.Viewport;
@@ -21,6 +23,10 @@ namespace TastyEditor.App.Viewport;
 public sealed class ViewportHost : FrameworkElement
 {
     private SceneGeometry? _scene;
+    // The live document, held only to hand Core the model a selection's records belong to (a group
+    // write needs the owning level to order its delta chains). The doc instance survives undo/redo —
+    // ApplyRestoredModel swaps its Model in place — so Model is always the current one.
+    private LevelDoc? _doc;
 
     // World -> screen: screen = (world - _offset) * _scale.
     private double _scale = 1.0;
@@ -33,14 +39,42 @@ public sealed class ViewportHost : FrameworkElement
     // grabbing that object instead of panning; the middle button has no other binding.
     private bool _panMiddle;
 
-    // Selection + move. _selected is the chosen SceneCross / ScenePoly / SceneLine.
+    // Selection + move. Since 1.1.0 the viewport holds a SET: _sel is every chosen SceneCross /
+    // ScenePoly / SceneLine, appended in paint order so the LAST one is the primitive the user can
+    // actually see, and _anchor is the member a click/ctrl-click just touched. _selected (below) is
+    // the primary — the anchor — which is what every pre-1.1.0 call site reads (the inspector, the
+    // context menu, AddEntity's prefill), so single-object behaviour is bit-identical; assigning it
+    // collapses the set, which is exactly what a plain click, a New/Duplicate re-anchor and a level
+    // swap have always meant.
     // _moving drags a selected cross whose Source is a movable entity/deco.
+    // _movingGroup drags the WHOLE set through GroupEdit's chain-ordered write lane (1.1.0).
+    // _marqueeing is the left-drag-on-empty-space rubber band that replaced the left-drag pan, which
+    // now lives on the middle button and on space+drag.
     // Polygon editing (slice D4.4): when a wall/area ScenePoly (its Source is a
     // field-re-serialisable record) is selected, _dragVert grabs one of its vertex
     // handles, and _movingPoly drags the whole shape. Both mutate the model in place
     // through SceneProjector; the encoder re-derives the bytes on save.
-    private object? _selected;
+    private readonly List<object> _sel = new();
+    private object? _anchor;
+    private object? _selected
+    {
+        get => _anchor;
+        set
+        {
+            _sel.Clear();
+            _anchor = null;
+            if (value is not null) { _sel.Add(value); _anchor = value; }
+        }
+    }
     private bool _moving;
+    private bool _movingGroup;
+    private bool _marqueeing;
+    private Point _marqueeA, _marqueeB;      // live rubber band, screen px
+    private bool _spaceDown;                 // space+drag = pan, so the left button is free to marquee
+    private Point _groupApplied;             // world delta the model has really absorbed this gesture
+    private Point _groupStartWorld;          // world cursor at press, the origin of the requested delta
+    private PointD _groupAnchorStart;        // the anchor record's absolute at press, for the residue check
+    private bool _groupMeasurable;           // that anchor has a readable absolute, so residue can be carried
     private bool _movingPoly;
     private bool _movingLine;   // R4: drags a whole selected path (SceneLine) whose Source is editable
     private int _dragVert = -1;
@@ -66,7 +100,7 @@ public sealed class ViewportHost : FrameworkElement
     private double _gripStartDeg;           // rotation at press
     private double _gripStartBearing;       // cursor bearing (degrees, clockwise from up) at press
 
-    // Layers dock state: hidden level indices (a level is shown unless listed here).
+    // Layers dock state: hidden layer indices (a layer is shown unless listed here).
     private readonly HashSet<int> _hidden = new();
 
     // Sprite rendering (S5-3): the WPF asset bridge for the current level, or null when
@@ -75,6 +109,11 @@ public sealed class ViewportHost : FrameworkElement
     // path so a dense level can be browsed without decoding sprites.
     private ISpriteSource? _sprites;
     private bool _dotsOnly;
+
+    // Level bounds (R5 follow-on): the selected level's playfield-edges rectangle read from its own
+    // sidecar .xml shell (edgeleft/top/right/bottom), drawn as a dashed world-space frame so the size
+    // is visible on the canvas, not just in the multilevel panel's text boxes. Re-read on level load
+    // and whenever the multilevel panel applies a change to this stage's shell.
 
     // TP1 goo face animation, mirroring the base editor's ~30fps `animate` loop (main.py): the pupils
     // track the live cursor (lerped toward look-at-mouse, or centered while the pointer hovers the goo,
@@ -149,6 +188,50 @@ public sealed class ViewportHost : FrameworkElement
         set { if (_alwaysSprites == value) return; _alwaysSprites = value; InvalidateVisual(); }
     }
 
+    private bool _showBounds = true;
+    private Rect? _levelBounds;
+
+    /// <summary>Show the current level's playfield-edges rectangle (from its sidecar shell) as a
+    /// dashed frame on the canvas. Persisted view option, on by default.</summary>
+    public bool ShowLevelBounds
+    {
+        get => _showBounds;
+        set { if (_showBounds == value) return; _showBounds = value; InvalidateVisual(); }
+    }
+
+    /// <summary>Re-read the loaded level's sidecar shell bounds so the on-canvas frame matches the
+    /// file. Called on level load and after the multilevel panel applies a bounds change.</summary>
+    public void ReloadLevelBounds()
+    {
+        _levelBounds = null;
+        if (_doc is not null)
+        {
+            try
+            {
+                string dir = System.IO.Path.GetDirectoryName(_doc.Path) ?? "";
+                if (LevelShell.TryRead(LevelShell.ShellPath(dir, _doc.Path), out var e))
+                    _levelBounds = new Rect(e.Left, e.Top, e.Width, e.Height);
+            }
+            catch { /* a missing or unreadable shell simply means no frame is drawn */ }
+        }
+        InvalidateVisual();
+    }
+
+    /// <summary>Reports whether the shell's Space key is currently held, which is the pan modifier
+    /// since 1.1.0 (a plain left-drag on empty space means marquee). MainWindow owns the key — it
+    /// already sees every keystroke through its window preview — and this only flips the cursor so the
+    /// affordance is visible over the canvas; no new input dependency is added.</summary>
+    public bool SpacePan
+    {
+        get => _spaceDown;
+        set
+        {
+            if (_spaceDown == value) return;
+            _spaceDown = value;
+            Cursor = value ? Cursors.SizeAll : Cursors.Arrow;
+        }
+    }
+
     /// <summary>Reports a human-readable description of the current selection (or an
     /// empty string when nothing is selected) so the shell can show it in a status bar.</summary>
     public event Action<string>? SelectionChanged;
@@ -204,6 +287,14 @@ public sealed class ViewportHost : FrameworkElement
     private static readonly Pen DecoPen = Freeze(new Pen(new SolidColorBrush(Color.FromArgb(160, 150, 150, 220)), 1.0));
     private static readonly Pen OtherPen = Freeze(new Pen(new SolidColorBrush(Color.FromArgb(160, 170, 170, 170)), 1.0));
     private static readonly Pen SelectPen = Freeze(new Pen(new SolidColorBrush(Color.FromRgb(96, 165, 250)), 1.6));
+    // 1.1.0 multi-selection chrome: a dashed box around the whole group and a translucent rubber band.
+    // Both are constant screen pixels like every other overlay, so they read at any zoom.
+    private static readonly Pen GroupPen = Freeze(new Pen(new SolidColorBrush(Color.FromArgb(190, 96, 165, 250)), 1.1) { DashStyle = new DashStyle(new double[] { 4, 3 }, 0) });
+    private static readonly Pen MarqueePen = Freeze(new Pen(new SolidColorBrush(Color.FromArgb(220, 96, 165, 250)), 1.0));
+    private static readonly Brush MarqueeBrush = FreezeBrush(new SolidColorBrush(Color.FromArgb(38, 96, 165, 250)));
+    private static readonly Brush ChipBrush = FreezeBrush(new SolidColorBrush(Color.FromArgb(215, 96, 165, 250)));
+    private static readonly Typeface ChipTypeface = new("Segoe UI");
+    private const double ChipFontPx = 11;
     private static readonly Brush HandleBrush = FreezeBrush(new SolidColorBrush(Color.FromRgb(96, 165, 250)));
     private const double HandleGrabPx = 9;   // screen-pixel radius to grab a vertex handle
     private const double HandleHalfPx = 4;   // half-size of the drawn handle square
@@ -217,6 +308,10 @@ public sealed class ViewportHost : FrameworkElement
     // unmistakable even with no art (the cross itself scales to the footprint beside it).
     private static readonly Pen FacingPen = Freeze(new Pen(new SolidColorBrush(Color.FromArgb(230, 235, 160, 90)), 1.4));
     private const double FacingTickPx = 10;
+    // Level-bounds frame: a solid, bright amber rectangle (the reference editor draws the boundary as a
+    // 3px solid rect, so a thin dashed line read as "nothing"). Constant screen pixels like every overlay,
+    // distinct from the blue selection / marquee and the yellow facing tick.
+    private static readonly Pen BoundsPen = Freeze(new Pen(new SolidColorBrush(Color.FromArgb(235, 235, 170, 70)), 2.2));
 
     private static Brush FreezeBrush(Brush b) { b.Freeze(); return b; }
 
@@ -224,9 +319,12 @@ public sealed class ViewportHost : FrameworkElement
 
     public void SetLevel(LevelDoc doc)
     {
+        _doc = doc;
         _scene = doc.Scene;
         _selected = null;
         _moving = false;
+        _movingGroup = false;
+        _marqueeing = false;
         _movingPoly = false;
         _movingLine = false;
         _dragVert = -1;
@@ -234,13 +332,183 @@ public sealed class ViewportHost : FrameworkElement
         _grip = GripMode.None;
         _gripCr = null;
         _hidden.Clear();
+        ReloadLevelBounds();
         RaiseSelection();
         FitToView();
         UpdateGooAnimation();
     }
 
-    /// <summary>The currently selected primitive (for the inspector), or null.</summary>
+    /// <summary>The currently selected primitive (for the inspector), or null. With a multi-selection
+    /// this is the primary member — the last one clicked — so single-object consumers are unchanged.</summary>
     public ISceneElem? SelectedElement => _selected as ISceneElem;
+
+    /// <summary>Every selected primitive, in paint order (the primary last). Read-only view of the
+    /// viewport's own set; callers that need the model records behind them want
+    /// <see cref="SelectedSources"/> or <see cref="SelectedKeys"/>.</summary>
+    public IReadOnlyList<object> SelectedAll => _sel;
+
+    /// <summary>How many primitives are selected (0, 1, or many). The shell dispatches the inspector
+    /// card and the context-menu wording on this.</summary>
+    public int SelectionCount => _sel.Count;
+
+    /// <summary>How many distinct OBJECTS the selection covers: primitives that share one record (a
+    /// wall's three shapes, a water rect plus its marker) count once. This is the number the bulk
+    /// commands act on, so it is the number the card, the status line and the menu all show.</summary>
+    public int SelectionRecords => SelectedSources().Count;
+
+    /// <summary>The selection as scene elements, for the inspector's group card.</summary>
+    public List<ISceneElem> SelectedElements()
+    {
+        var list = new List<ISceneElem>();
+        foreach (var o in _sel) if (o is ISceneElem se) list.Add(se);
+        return list;
+    }
+
+    /// <summary>The model record or edit handle behind each selected primitive, deduplicated by
+    /// identity: one record can project as several primitives (a wall with three shapes, a water rect
+    /// plus its marker), and an edit must apply to it once. This is what the EditOps batch commands
+    /// and <see cref="MoveSelectionBy"/> operate on.</summary>
+    public List<object?> SelectedSources()
+    {
+        var list = new List<object?>();
+        var seen = new HashSet<object>();
+        foreach (var o in _sel)
+        {
+            var src = SourceOf(o);
+            if (src is null) continue;
+            var k = GroupEdit.KeyOf(src);
+            if (k is null || !seen.Add(k)) continue;
+            list.Add(src);
+        }
+        return list;
+    }
+
+    /// <summary>Identity keys of the current selection, taken <em>before</em> a length-changing edit so
+    /// the caller can put the same records back on screen with <see cref="SelectByKeys"/> afterwards —
+    /// a projected primitive does not survive a re-project, but its record's section/ordinal does.</summary>
+    public List<object?> SelectedKeys()
+    {
+        var list = new List<object?>();
+        foreach (var s in SelectedSources()) list.Add(GroupEdit.KeyOf(s));
+        return list;
+    }
+
+    /// <summary>Re-anchor a selection onto the live scene from keys captured by
+    /// <see cref="SelectedKeys"/> (or produced by a batch duplicate's <c>created</c> list) — either the
+    /// key itself or the record behind it is accepted, since keys are what the lookup takes and the
+    /// mapping is idempotent. Members the new scene no longer projects are dropped, so a stale key
+    /// after an undo simply stops being selected instead of pointing at freed bytes.</summary>
+    public int SelectByKeys(IReadOnlyList<object?> keys)
+    {
+        _sel.Clear();
+        _anchor = null;
+        if (_scene is null || keys.Count == 0) { RaiseSelection(); InvalidateVisual(); return 0; }
+
+        var wanted = new HashSet<object>();
+        foreach (var k in keys)
+        {
+            var kk = GroupEdit.KeyOf(k);
+            if (kk is not null) wanted.Add(kk);
+        }
+        var got = new HashSet<object>();
+        foreach (var p in _scene.Polys) TryAdd(p, p.Source, wanted, got);
+        foreach (var l in _scene.Lines) TryAdd(l, l.Source, wanted, got);
+        foreach (var c in _scene.Crosses) TryAdd(c, c.Source, wanted, got);
+        if (_sel.Count > 0) _anchor = _sel[^1];
+        RaiseSelection();
+        InvalidateVisual();
+        return _sel.Count;
+    }
+
+    private void TryAdd(object prim, object? src, HashSet<object> wanted, HashSet<object> got)
+    {
+        if (src is null) return;
+        var k = GroupEdit.KeyOf(src);
+        if (k is null || !wanted.Contains(k) || !got.Add(k)) return;
+        if (_hidden.Contains((prim as ISceneElem)?.Layer ?? -1)) return;
+        _sel.Add(prim);
+    }
+
+    /// <summary>R5: keep the same Tasty Planet 1 elements selected across a re-projection, the
+    /// multi-object form of <see cref="SelectTp1Path"/> — every member's identity is its path from the
+    /// root, which survives the tree rebuild a tp1 write does.</summary>
+    public int SelectTp1Paths(IReadOnlyList<int[]> paths)
+    {
+        var keys = new List<object?>();
+        if (_scene is null) return 0;
+        foreach (var pa in paths)
+        {
+            if (pa is null) continue;
+            object? found = null;
+            foreach (var l in _scene.Lines)
+                if (l.Source is TastyEditor.Core.Levels.Tp1Handle h && SameTp1Path(h.Path, pa)) { found = l; break; }
+            if (found is null)
+                foreach (var c in _scene.Crosses)
+                    if (c.Source is TastyEditor.Core.Levels.Tp1Handle h && SameTp1Path(h.Path, pa)) { found = c; break; }
+            if (found is not null) keys.Add(GroupEdit.KeyOf(SourceOf(found)));
+        }
+        return SelectByKeys(keys);
+    }
+
+    /// <summary>The model object a primitive was projected from (null for a marker with no source,
+    /// e.g. a guide polygon). One place, so the set-based paths never repeat the type test.</summary>
+    internal static object? SourceOf(object? prim) => prim switch
+    {
+        SceneCross cr => cr.Source,
+        ScenePoly sp => sp.Source,
+        SceneLine sl => sl.Source,
+        _ => null,
+    };
+
+    /// <summary>True when a group drag/write has movable members, reporting how many of the distinct
+    /// records can be moved so the status line and the inspector can name the ones that cannot.</summary>
+    public bool CanMoveSelection(out int movable, out int total)
+    {
+        movable = 0;
+        var srcs = SelectedSources();
+        total = srcs.Count;
+        foreach (var s in srcs) if (GroupEdit.CanMove(s)) movable++;
+        return movable > 0;
+    }
+
+    /// <summary>Translate every movable member of the selection by the same world delta through
+    /// <see cref="GroupEdit"/> — each delta chain written in the order that pins everything else — and
+    /// re-sync the projected primitives from the model rather than accumulating the requested delta, so
+    /// a quantised family (a tb deco rounds to centiunits, an f4/f5 entity to whole units) carries its
+    /// residue into the next mouse-move instead of losing it. Returns the number of records moved.</summary>
+    public int MoveSelectionBy(double dx, double dy)
+    {
+        var srcs = SelectedSources();
+        if (srcs.Count == 0 || (dx == 0 && dy == 0)) return 0;
+        int n = GroupEdit.Move(_doc?.Model, srcs, dx, dy);
+        if (n > 0) ResyncSelection();
+        return n;
+    }
+
+    /// <summary>Push the projected primitives' cached geometry back out of the model after a group
+    /// write: a cross takes its position from <see cref="SceneProjector.GetPos"/> (which is the
+    /// record's real absolute, so the quantisation residue is invisible here), a poly or path
+    /// re-reads its world points. Length-preserving, so no re-projection and no selection churn.</summary>
+    private void ResyncSelection()
+    {
+        foreach (var o in _sel) switch (o)
+        {
+            case SceneCross cr when cr.Source is not null:
+            {
+                var w = SceneProjector.GetPos(cr.Source);
+                if (w is not null) cr.At = w.Value;
+                break;
+            }
+            case ScenePoly sp when sp.Source is not null:
+                RefreshPoly(sp);
+                break;
+            case SceneLine sl when sl.Source is not null:
+                RefreshPath(sl);
+                break;
+        }
+        InvalidateVisual();
+    }
+
 
     /// <summary>Swap in a freshly projected scene (after a length-changing model edit that
     /// invalidated the previously projected handles) while preserving the layer-visibility set.
@@ -250,6 +518,8 @@ public sealed class ViewportHost : FrameworkElement
         _scene = scene;
         _selected = null;
         _moving = false;
+        _movingGroup = false;
+        _marqueeing = false;
         _movingPoly = false;
         _movingLine = false;
         _dragVert = -1;
@@ -335,12 +605,20 @@ public sealed class ViewportHost : FrameworkElement
         return true;
     }
 
-    /// <summary>Show only the levels not listed in <paramref name="hidden"/>.</summary>
+    /// <summary>Show only the layers not listed in <paramref name="hidden"/>. A multi-selection keeps
+    /// the members that are still visible — hiding a layer should not throw away the work of marqueeing
+    /// twelve objects — and an all-hidden selection clears itself. Whenever members are dropped the
+    /// selection is re-announced, so the group card and the status line count what is still selectable
+    /// rather than what the marquee first caught (the layer dock's "only" button makes this the normal
+    /// way to shrink a group).</summary>
     public void SetHiddenLayers(IEnumerable<int> hidden)
     {
         _hidden.Clear();
         foreach (var h in hidden) _hidden.Add(h);
-        if (_selected is ISceneElem se && _hidden.Contains(se.Layer)) _selected = null;
+        int before = _sel.Count;
+        _sel.RemoveAll(o => _hidden.Contains((o as ISceneElem)?.Layer ?? -1));
+        if (_anchor is not null && !_sel.Contains(_anchor)) _anchor = _sel.Count > 0 ? _sel[^1] : null;
+        if (_sel.Count != before) RaiseSelection();
         InvalidateVisual();
     }
 
@@ -376,19 +654,25 @@ public sealed class ViewportHost : FrameworkElement
         return false;
     }
 
-    /// <summary>Add <paramref name="deltaDeg"/> world degrees to the selected decoration's
-    /// rotation (the keyboard nudge path). No-op for a non-rotatable selection.</summary>
+    /// <summary>Add <paramref name="deltaDeg"/> world degrees to every rotatable member of the
+    /// selection (the keyboard nudge path) — a per-record turn, never an orbit about a centroid, which
+    /// 1.1.0 deliberately does not do. Reports whether anything actually turned.</summary>
     public bool NudgeSelectionRotation(double deltaDeg)
     {
-        if (_selected is SceneCross cr && SceneProjector.NudgeRotationDeg(cr.Source, deltaDeg))
+        bool any = false;
+        foreach (var o in _sel)
+            if (o is SceneCross cr && SceneProjector.NudgeRotationDeg(cr.Source, deltaDeg))
+            {
+                cr.RotationDeg = SceneProjector.GetRotationDeg(cr.Source) ?? cr.RotationDeg;
+                SceneProjector.ApplyEntityFacing(cr);   // element entities: keep facing as a mirror, not a spin
+                any = true;
+            }
+        if (any)
         {
-            cr.RotationDeg = SceneProjector.GetRotationDeg(cr.Source) ?? cr.RotationDeg;
-            SceneProjector.ApplyEntityFacing(cr);   // element entities: keep facing as a mirror, not a spin
             Edited?.Invoke();
             InvalidateVisual();
-            return true;
         }
-        return false;
+        return any;
     }
 
     /// <summary>Select the next movable marker (a typed entity/deco) after the current
@@ -465,13 +749,43 @@ public sealed class ViewportHost : FrameworkElement
         var p = e.GetPosition(this);
         _lastMouse = p;
         _dragMoved = false;
-        _moving = _movingPoly = _movingLine = false;
+        _moving = _movingPoly = _movingLine = _movingGroup = false;
+        _marqueeing = false;
         _dragVert = -1;
 
-        // Double-click on a selected polygon's edge inserts a new vertex at the cursor,
-        // then grabs it so a continued drag positions it precisely. Only fires when the
-        // click is near an edge (world tolerance scaled from the pixel grab radius).
-        if (e.ClickCount == 2 && _selected is ScenePoly spAdd && IsEditablePoly(spAdd))
+        // 1.1.0 (1): space held down turns the left button into the pan button. Checked before every
+        // grab so a space-click can never select, resize or move anything, and before the hit-test
+        // because a pan is aimed at the camera, not at an object.
+        if (_spaceDown)
+        {
+            _panning = true;
+            CaptureMouse();
+            return;
+        }
+
+        bool ctrl = Keyboard.Modifiers.HasFlag(ModifierKeys.Control);
+        var hitPress = HitTest(p);
+
+        // 1.1.0 (2): ctrl-click adds the object under the cursor to the set, or takes it back out if
+        // it is already in there, and makes it the anchor. No drag starts from this gesture by design:
+        // one press either edits the selection or moves it, never both.
+        if (ctrl)
+        {
+            if (hitPress is not null)
+            {
+                if (!_sel.Remove(hitPress)) _sel.Add(hitPress);
+                _anchor = _sel.Count > 0 ? _sel[^1] : null;
+                RaiseSelection();
+                InvalidateVisual();
+            }
+            return;
+        }
+
+        // Double-click on a selected polygon's edge inserts a new vertex at the cursor, then grabs it
+        // so a continued drag positions it precisely. Only fires when the click is near an edge (world
+        // tolerance scaled from the pixel grab radius), and only for a SINGLE selection — a group's
+        // vertex handles are not drawn, so grabbing an invisible one would resize one member by feel.
+        if (e.ClickCount == 2 && _sel.Count == 1 && _selected is ScenePoly spAdd && IsEditablePoly(spAdd))
         {
             var wa = ToWorld(p);
             if (SceneProjector.TryAddPolyVertex(spAdd.Source, spAdd.ShapeIndex, new PointD(wa.X, wa.Y), HandleGrabPx / _scale, out int idx))
@@ -488,7 +802,7 @@ public sealed class ViewportHost : FrameworkElement
 
         // R4 path parity: a double-click on a selected path's segment inserts a new anchor at the
         // cursor, then grabs it so a continued drag positions it precisely.
-        if (e.ClickCount == 2 && _selected is SceneLine slAdd && IsEditableLine(slAdd))
+        if (e.ClickCount == 2 && _sel.Count == 1 && _selected is SceneLine slAdd && IsEditableLine(slAdd))
         {
             var wa = ToWorld(p);
             if (SceneProjector.TryAddPathPoint(slAdd.Source, new PointD(wa.X, wa.Y), HandleGrabPx / _scale, out int sidx))
@@ -506,7 +820,7 @@ public sealed class ViewportHost : FrameworkElement
         // If an editable polygon is already selected, a press on one of its vertex
         // handles grabs that vertex (checked before re-hittesting so the handles sit
         // "on top" of the shape body).
-        if (_selected is ScenePoly spSel && IsEditablePoly(spSel))
+        if (_sel.Count == 1 && _selected is ScenePoly spSel && IsEditablePoly(spSel))
         {
             int vi = NearestVertexHandle(spSel, p);
             if (vi >= 0)
@@ -519,7 +833,7 @@ public sealed class ViewportHost : FrameworkElement
         }
 
         // R4: a press on a selected path's anchor handle grabs that spline point.
-        if (_selected is SceneLine slSel && IsEditableLine(slSel))
+        if (_sel.Count == 1 && _selected is SceneLine slSel && IsEditableLine(slSel))
         {
             int ai = NearestHandleAt(slSel.Points, p);
             if (ai >= 0)
@@ -533,8 +847,10 @@ public sealed class ViewportHost : FrameworkElement
 
         // R2 transform handles on the selected marker: the knob above its box rotates, the
         // corner grips resize. Grabbed before the re-hittest so a handle sits "on top" of its
-        // object even when the cursor misses the marker centre, exactly like vertex handles.
-        if (_selected is SceneCross crSel && TryCrossQuad(crSel, out var sq, out var sa))
+        // object even when the cursor misses the marker centre, exactly like vertex handles. Skipped
+        // for a group, where neither is drawn: a press near a corner must move the group, not resize
+        // the one object that happened to be under it.
+        if (_sel.Count == 1 && _selected is SceneCross crSel && TryCrossQuad(crSel, out var sq, out var sa))
         {
             if (SceneProjector.IsRotatable(crSel.Source) && Dist(KnobPos(sq, sa), p) <= HandleGrabPx)
             {
@@ -571,17 +887,50 @@ public sealed class ViewportHost : FrameworkElement
             }
         }
 
-        var hit = HitTest(p);
-        bool changedSel = !ReferenceEquals(hit, _selected);
-        _selected = hit;
-        if (changedSel) RaiseSelection();
+        // 1.1.0 (3): a press on something already inside a multi-selection keeps the whole set and
+        // drags it as one group through GroupEdit. The per-object paths below stay reserved for a
+        // single selection, so an R2 drag of one object behaves exactly as it shipped.
+        if (hitPress is not null && _sel.Count > 1 && _sel.Contains(hitPress))
+        {
+            _anchor = hitPress;
+            var gw = ToWorld(p);
+            _lastWorld = gw;
+            _groupStartWorld = gw;
+            _groupApplied = new Point(0, 0);
+            var ap = SceneProjector.GetPos(SourceOf(hitPress));
+            _groupMeasurable = ap is not null;
+            _groupAnchorStart = ap ?? default;
+            _movingGroup = true;
+            RaiseSelection();      // the anchor (and so the inspector's subject) changed
+            CaptureMouse();
+            InvalidateVisual();
+            return;
+        }
+
+        // 1.1.0 (4): a press on a new object collapses the selection to it, as it always did.
+        // 1.1.0 (5): a press on EMPTY space starts the marquee and deliberately leaves the current set
+        // alone — a rubber band is only committed on release, so the group stays highlighted while it
+        // is being drawn. Panning moved to the middle button and to space+drag; a left-drag that starts
+        // on an object this build cannot move still pans, exactly as before.
+        var hit = hitPress;
+        if (hit is null)
+        {
+            _marqueeing = true;
+            _marqueeA = _marqueeB = p;
+        }
+        else
+        {
+            bool changedSel = !ReferenceEquals(hit, _selected);
+            _selected = hit;
+            if (changedSel) RaiseSelection();
+        }
 
         var w = ToWorld(p);
         _lastWorld = w;
         if (hit is SceneCross cr && SceneProjector.IsMovable(cr.Source)) _moving = true;
         else if (hit is ScenePoly sp && IsEditablePoly(sp)) _movingPoly = true;
         else if (hit is SceneLine sl && IsEditableLine(sl)) _movingLine = true;
-        else _panning = true;
+        else if (hit is not null) _panning = true;   // a record this build cannot move: the drag pans, as before
         CaptureMouse();
         InvalidateVisual();
     }
@@ -597,6 +946,39 @@ public sealed class ViewportHost : FrameworkElement
         _gooMouse = p; _gooMouseInside = true;
         if (_gooLive) InvalidateVisual();
 
+        // 1.1.0: the rubber band is pure view state, so it just moves the second corner and repaints.
+        if (_marqueeing)
+        {
+            _marqueeB = p;
+            InvalidateVisual();
+            return;
+        }
+
+        // 1.1.0 group drag: ask for the delta since the PRESS, not since the last mouse-move, then
+        // measure what the model actually absorbed off the anchor record and remember that as paid.
+        // A tb deco rounds its delta to centiunits and an element entity to whole world units, so
+        // without this the sub-unit residue of every frame is thrown away and a slow drag crawls
+        // behind the cursor; with it, the owed amount rides on the next move until the record can pay.
+        if (_movingGroup)
+        {
+            var gw = ToWorld(p);
+            double reqX = gw.X - _groupStartWorld.X, reqY = gw.Y - _groupStartWorld.Y;
+            double gdx = reqX - _groupApplied.X, gdy = reqY - _groupApplied.Y;
+            if ((gdx != 0 || gdy != 0) && MoveSelectionBy(gdx, gdy) > 0)
+            {
+                _dragMoved = true;
+                if (_groupMeasurable)
+                {
+                    var now = SceneProjector.GetPos(SourceOf(_anchor));
+                    if (now is not null)
+                        _groupApplied = new Point(now.Value.X - _groupAnchorStart.X, now.Value.Y - _groupAnchorStart.Y);
+                }
+                else _groupApplied = new Point(reqX, reqY);
+            }
+            InvalidateVisual();
+            return;
+        }
+
         // R2 grip drags preview on the cross's render inputs only — no model write until release.
         if (_grip != GripMode.None && _gripCr is { } gcr)
         {
@@ -610,7 +992,10 @@ public sealed class ViewportHost : FrameworkElement
             else
             {
                 GripFactors(p, out _gripF, out _gripFx, out _gripFy);
-                bool free = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) && gcr.Kind == SceneKind.Deco && _gripAxes is not null;
+                // Deco corner grips resize per axis by default (the format stores the pair); Shift
+                // locks the aspect back to a uniform multiplier. An entity has one mass field, so
+                // its grip is always uniform no matter what Shift does.
+                bool free = !Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) && gcr.Kind == SceneKind.Deco && _gripAxes is not null;
                 double fw = free ? _gripFx : _gripF, fh = free ? _gripFy : _gripF;
                 if (gcr.Kind == SceneKind.Deco)
                 {
@@ -687,7 +1072,10 @@ public sealed class ViewportHost : FrameworkElement
             double dx = w.X - _lastWorld.X, dy = w.Y - _lastWorld.Y;
             if ((dx != 0 || dy != 0) && SceneProjector.TryMoveEntity(c.Source, dx, dy))
             {
-                c.At = new PointD(c.At.X + dx, c.At.Y + dy);
+                // Re-read the record rather than accumulating the requested delta: the quantised
+                // families land at a rounded absolute, and painting that is what the group lane does
+                // too, so a single f4/f5 entity no longer drifts away from the cursor over a long drag.
+                c.At = SceneProjector.GetPos(c.Source) ?? new PointD(c.At.X + dx, c.At.Y + dy);
                 _dragMoved = true;
             }
             _lastWorld = w;
@@ -706,9 +1094,22 @@ public sealed class ViewportHost : FrameworkElement
     {
         base.OnMouseLeftButtonUp(e);
         if (_grip != GripMode.None) CommitGrip();   // one model write per gesture, then undo/dirty as usual
+        // 1.1.0: the rubber band resolves here. Under a few pixels of travel it was a click on empty
+        // space, so it clears the selection like a click always did; otherwise it becomes the set
+        // (ctrl held unions into what was already selected).
+        if (_marqueeing)
+        {
+            _marqueeing = false;
+            var band = new Rect(_marqueeA, e.GetPosition(this));
+            if (band.Width < 3 && band.Height < 3) _selected = null;
+            else CommitMarquee(band, Keyboard.Modifiers.HasFlag(ModifierKeys.Control));
+            RaiseSelection();
+            InvalidateVisual();
+        }
         if (_dragMoved) Edited?.Invoke();
         _panning = false;
         _moving = false;
+        _movingGroup = false;
         _movingPoly = false;
         _movingLine = false;
         _dragVert = -1;
@@ -734,7 +1135,7 @@ public sealed class ViewportHost : FrameworkElement
         base.OnMouseUp(e);
         if (e.ChangedButton != MouseButton.Middle) return;
         _panMiddle = false;
-        if (Mouse.LeftButton != MouseButtonState.Pressed && !_panning && !_moving && !_movingPoly && _dragVert < 0)
+        if (Mouse.LeftButton != MouseButtonState.Pressed && !_panning && !_moving && !_movingGroup && !_movingPoly && _dragVert < 0)
             ReleaseMouseCapture();
         e.Handled = true;
     }
@@ -776,10 +1177,12 @@ public sealed class ViewportHost : FrameworkElement
                 return;
             }
         }
-        // A right-click on empty space keeps the current selection (so the menu can act on it);
-        // a right-click on an object selects that object first, exactly like a left-click.
+        // A right-click on empty space keeps the current selection (so the menu can act on it); a
+        // right-click on an object selects that object first, exactly like a left-click — except when
+        // the object is already part of the group, which keeps the whole set so a menu on a member
+        // applies to everything the user marqueeed.
         var hit = HitTest(p);
-        if (hit is not null && !ReferenceEquals(hit, _selected))
+        if (hit is not null && !_sel.Contains(hit))
         {
             _selected = hit;
             RaiseSelection();
@@ -878,6 +1281,11 @@ public sealed class ViewportHost : FrameworkElement
             if (!_hidden.Contains(poly.Layer)) DrawPoly(dc, PenFor(poly.Kind), poly.Points);
         foreach (var line in _scene.Lines)
             if (!_hidden.Contains(line.Layer)) DrawLine(dc, PenFor(line.Kind), line.Points);
+
+        // Level-bounds frame on top of the art: on levels whose dirt / background fills the whole
+        // playfield the frame would otherwise be buried under the sprites, so it reads as "no bounds".
+        // It is editor-only chrome, drawn before the selection so selected-object handles stay visible.
+        DrawLevelBounds(dc);
 
         DrawSelection(dc, mark);
         dc.Pop();
@@ -1309,7 +1717,7 @@ public sealed class ViewportHost : FrameworkElement
     private static double BearingDeg(double dx, double dy) => Math.Atan2(dx, -dy) * 180.0 / Math.PI;
 
     /// <summary>Unit vectors along the box's own width and height edges at press time — the axes
-    /// a free (Shift) resize scales along.</summary>
+    /// a free (default, no-Shift) resize scales along.</summary>
     private static void GripAxes(Point[] q, out Point u, out Point v)
     {
         double ux = q[1].X - q[0].X, uy = q[1].Y - q[0].Y;
@@ -1362,14 +1770,14 @@ public sealed class ViewportHost : FrameworkElement
         _gripCr = null;
     }
 
-    // The size half of CommitGrip: a decoration takes its uniform scale knob, or — only while
-    // Shift is held, and only because every deco record really stores the pair — its free axes.
+    // The size half of CommitGrip: a decoration resizes per axis by default (every deco record
+    // really stores the pair), and Shift locks the original aspect with the uniform multiplier.
     // An entity only ever has the one field, so its grip is uniform no matter what Shift does.
     private bool CommitSize(object src, SceneCross cr)
     {
         if (SceneProjector.FieldGet(src, "dsize") is double s0)
         {
-            bool free = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift)
+            bool free = !Keyboard.Modifiers.HasFlag(ModifierKeys.Shift)
                 && cr.Kind == SceneKind.Deco && _gripAxes is not null;
             if (free)
             {
@@ -1386,39 +1794,156 @@ public sealed class ViewportHost : FrameworkElement
         return false;
     }
 
+    /// <summary>Draw the level's playfield-edges rectangle as a solid world-space frame. The four
+    /// edge values are world coords, mapped through the same ToScreen as the scene, so the box scales
+    /// and pans with the camera; the stroke stays a constant screen width. Drawn on top of the art (but
+    /// under the selection) so it is still visible where a full-playfield background covers the edges.</summary>
+    private void DrawLevelBounds(DrawingContext dc)
+    {
+        if (!_showBounds || _levelBounds is not Rect b || b.Width <= 0 || b.Height <= 0) return;
+        var p0 = ToScreen(new PointD(b.Left, b.Top));
+        var p1 = ToScreen(new PointD(b.Right, b.Bottom));
+        dc.DrawRectangle(null, BoundsPen, new Rect(p0, p1));
+    }
+
     private void DrawSelection(DrawingContext dc, double mark)
     {
-        switch (_selected)
+        // 1.1.0: every member gets the same ring / outline it got alone, but the manipulation chrome
+        // (vertex handles, the rotate knob, the corner grips) only appears for a single selection —
+        // those are per-object edits, so R2 looks and behaves exactly as it shipped.
+        foreach (var o in _sel)
         {
-            case SceneCross cr:
-                if (_hidden.Contains(cr.Layer)) break;
-                var c = ToScreen(cr.At);
-                dc.DrawEllipse(null, SelectPen, c, mark + 4, mark + 4);
-                DrawTransformHandles(dc, cr);
-                break;
-            case ScenePoly sp:
-                if (_hidden.Contains(sp.Layer)) break;
-                DrawPoly(dc, SelectPen, sp.Points);
-                if (IsEditablePoly(sp))
-                    foreach (var pt in sp.Points)
-                    {
-                        var s = ToScreen(pt);
-                        dc.DrawRectangle(HandleBrush, SelectPen,
-                            new Rect(s.X - HandleHalfPx, s.Y - HandleHalfPx, 2 * HandleHalfPx, 2 * HandleHalfPx));
-                    }
-                break;
-            case SceneLine sl:
-                if (_hidden.Contains(sl.Layer)) break;
-                DrawLine(dc, SelectPen, sl.Points);
-                if (IsEditableLine(sl))
-                    foreach (var pt in sl.Points)
-                    {
-                        var s = ToScreen(pt);
-                        dc.DrawRectangle(HandleBrush, SelectPen,
-                            new Rect(s.X - HandleHalfPx, s.Y - HandleHalfPx, 2 * HandleHalfPx, 2 * HandleHalfPx));
-                    }
-                break;
+            switch (o)
+            {
+                case SceneCross cr:
+                    if (_hidden.Contains(cr.Layer)) break;
+                    var c = ToScreen(cr.At);
+                    dc.DrawEllipse(null, SelectPen, c, mark + 4, mark + 4);
+                    if (_sel.Count == 1) DrawTransformHandles(dc, cr);
+                    break;
+                case ScenePoly sp:
+                    if (_hidden.Contains(sp.Layer)) break;
+                    DrawPoly(dc, SelectPen, sp.Points);
+                    if (_sel.Count == 1 && IsEditablePoly(sp))
+                        foreach (var pt in sp.Points)
+                        {
+                            var s = ToScreen(pt);
+                            dc.DrawRectangle(HandleBrush, SelectPen,
+                                new Rect(s.X - HandleHalfPx, s.Y - HandleHalfPx, 2 * HandleHalfPx, 2 * HandleHalfPx));
+                        }
+                    break;
+                case SceneLine sl:
+                    if (_hidden.Contains(sl.Layer)) break;
+                    DrawLine(dc, SelectPen, sl.Points);
+                    if (_sel.Count == 1 && IsEditableLine(sl))
+                        foreach (var pt in sl.Points)
+                        {
+                            var s = ToScreen(pt);
+                            dc.DrawRectangle(HandleBrush, SelectPen,
+                                new Rect(s.X - HandleHalfPx, s.Y - HandleHalfPx, 2 * HandleHalfPx, 2 * HandleHalfPx));
+                        }
+                    break;
+            }
         }
+        if (_sel.Count > 1) DrawGroupChrome(dc);
+        if (_marqueeing) DrawMarquee(dc);
+    }
+
+    /// <summary>The group's own chrome: a dashed box around the union of its members' painted boxes plus
+    /// a constant-pixel count chip on its top-left. Deliberately nothing else — 1.1.0 moves a group, it
+    /// does not turn or resize it about a centroid, so no knob and no grips are drawn (or grabbed).</summary>
+    private void DrawGroupChrome(DrawingContext dc)
+    {
+        Rect? acc = null;
+        foreach (var o in _sel)
+            if (PrimBounds(o, out var b)) acc = acc is null ? b : Rect.Union(acc.Value, b);
+        if (acc is null) return;
+        var box = acc.Value;
+        dc.DrawRectangle(null, GroupPen, box);
+
+        const double padX = 5, padY = 3;
+        var ft = new FormattedText($"{_sel.Count} selected", CultureInfo.CurrentCulture, FlowDirection.LeftToRight,
+            ChipTypeface, ChipFontPx, Brushes.White, VisualTreeHelper.GetDpi(this).PixelsPerDip);
+        var at = new Point(Math.Max(2, box.Left), Math.Max(2, box.Top - ft.Height - 2 * padY));
+        dc.DrawRoundedRectangle(ChipBrush, null, new Rect(at.X, at.Y, ft.Width + 2 * padX, ft.Height + 2 * padY), 3, 3);
+        dc.DrawText(ft, new Point(at.X + padX, at.Y + padY));
+    }
+
+    /// <summary>The live rubber band: a translucent fill with a 1 px border, drawn while the drag is
+    /// still running so the user can see what the release will take.</summary>
+    private void DrawMarquee(DrawingContext dc)
+    {
+        var r = new Rect(_marqueeA, _marqueeB);
+        if (r.Width < 1 && r.Height < 1) return;
+        dc.DrawRectangle(MarqueeBrush, MarqueePen, r);
+    }
+
+    /// <summary>The painted screen box of one primitive: the four corners of exactly the quad a marker
+    /// draws (so a rotated sprite is covered by its real footprint), or the bounds of a poly / path's
+    /// cached world points. Inflated by a pixel so a flat line or a degenerate shape still has an area
+    /// for the band to intersect — <see cref="Rect.IntersectsWith"/> treats an empty rect as nothing.</summary>
+    private bool PrimBounds(object prim, out Rect r)
+    {
+        r = Rect.Empty;
+        switch (prim)
+        {
+            case SceneCross cr when TryCrossQuad(cr, out var q, out _):
+            {
+                double x0 = q[0].X, y0 = q[0].Y, x1 = q[0].X, y1 = q[0].Y;
+                for (int i = 1; i < q.Length; i++)
+                {
+                    if (q[i].X < x0) x0 = q[i].X; else if (q[i].X > x1) x1 = q[i].X;
+                    if (q[i].Y < y0) y0 = q[i].Y; else if (q[i].Y > y1) y1 = q[i].Y;
+                }
+                r = new Rect(x0 - 1, y0 - 1, x1 - x0 + 2, y1 - y0 + 2);
+                return true;
+            }
+            case ScenePoly sp when sp.Points.Count > 0: return PointBounds(sp.Points, out r);
+            case SceneLine sl when sl.Points.Count > 0: return PointBounds(sl.Points, out r);
+            default: return false;
+        }
+    }
+
+    private bool PointBounds(List<PointD> pts, out Rect r)
+    {
+        double x0 = double.MaxValue, y0 = double.MaxValue, x1 = double.MinValue, y1 = double.MinValue;
+        foreach (var pt in pts)
+        {
+            var s = ToScreen(pt);
+            if (s.X < x0) x0 = s.X;
+            if (s.X > x1) x1 = s.X;
+            if (s.Y < y0) y0 = s.Y;
+            if (s.Y > y1) y1 = s.Y;
+        }
+        r = new Rect(x0 - 1, y0 - 1, x1 - x0 + 2, y1 - y0 + 2);
+        return true;
+    }
+
+    /// <summary>Every visible primitive whose painted box intersects <paramref name="band"/>, bottom
+    /// first (polys, then paths, then markers in their z order), so the last one appended — the anchor,
+    /// which the inspector shows and a group drag measures — is the object on top that the user saw.</summary>
+    private List<object> HitTestAll(Rect band)
+    {
+        var list = new List<object>();
+        if (_scene is null) return list;
+        foreach (var sp in _scene.Polys)
+            if (!_hidden.Contains(sp.Layer) && PrimBounds(sp, out var pb) && pb.IntersectsWith(band)) list.Add(sp);
+        foreach (var sl in _scene.Lines)
+            if (!_hidden.Contains(sl.Layer) && PrimBounds(sl, out var lb) && lb.IntersectsWith(band)) list.Add(sl);
+        foreach (var cr in _scene.PaintOrder())
+            if (!_hidden.Contains(cr.Layer) && PrimBounds(cr, out var cb) && cb.IntersectsWith(band)) list.Add(cr);
+        return list;
+    }
+
+    /// <summary>Make a finished rubber band the selection: replace it, or union into it when Ctrl is
+    /// held. Members the set already has are not added twice.</summary>
+    private int CommitMarquee(Rect band, bool union)
+    {
+        if (!union) { _sel.Clear(); _anchor = null; }
+        foreach (var prim in HitTestAll(band))
+            if (!_sel.Contains(prim)) _sel.Add(prim);
+        if (_sel.Count > 0) _anchor = _sel[^1];
+        return _sel.Count;
     }
 
     /// <summary>The manipulation chrome over the selected marker: its box outline, a grip square
@@ -1456,7 +1981,38 @@ public sealed class ViewportHost : FrameworkElement
 
     // ------------------------------------------------------- selection -----
 
-    private void RaiseSelection() => SelectionChanged?.Invoke(Describe(_selected));
+    private void RaiseSelection() => SelectionChanged?.Invoke(_sel.Count > 1 ? DescribeGroup() : Describe(_anchor));
+
+    /// <summary>The multi-selection status line: how many objects, what kinds they are, and honestly
+    /// how many of them this build cannot move yet — so a drag that leaves three records behind is
+    /// explained before it happens, not after.</summary>
+    private string DescribeGroup()
+    {
+        var byKind = new List<(SceneKind Kind, int N)>();
+        int records = 0, movable = 0;
+        var seen = new HashSet<object>();
+        foreach (var o in _sel)
+        {
+            if (o is not ISceneElem se) continue;
+            int i = byKind.FindIndex(e => e.Kind == se.Kind);
+            if (i < 0) byKind.Add((se.Kind, 1)); else byKind[i] = (byKind[i].Kind, byKind[i].N + 1);
+
+            var src = SourceOf(o);
+            var k = GroupEdit.KeyOf(src);
+            if (src is null || k is null || !seen.Add(k)) continue;
+            records++;
+            if (GroupEdit.CanMove(src)) movable++;
+        }
+
+        var parts = new List<string>();
+        foreach (var (kind, n) in byKind) parts.Add($"{n} {UiText.KindPlural(kind, n)}");
+        int stuck = records - movable;
+        var s = $"{UiText.Counted(records, "object")} · {string.Join(", ", parts)}";
+        if (movable == 0) return s + " · none of these can be moved yet";
+        s += " · drag to move them together";
+        if (stuck > 0) s += $" ({stuck} the editor can't move yet)";
+        return s;
+    }
 
     private static string Describe(object? sel) => sel switch
     {
@@ -1541,15 +2097,10 @@ public sealed class ViewportHost : FrameworkElement
             if (ReferenceEquals(l.Source, src)) RefreshPath(l);
     }
 
-    /// <summary>Pull the selected polygon or path's cached world points back from the model and
+    /// <summary>Pull every selected polygon or path's cached world points back from the model and
     /// repaint. Used after an inspector field edit (e.g. water centre/size) so the on-screen
     /// shape tracks the numeric panel without a full re-projection or a selection change.</summary>
-    public void SyncSelectionGeometry()
-    {
-        if (_selected is ScenePoly sp) RefreshPoly(sp);
-        else if (_selected is SceneLine sl) RefreshPath(sl);
-        InvalidateVisual();
-    }
+    public void SyncSelectionGeometry() => ResyncSelection();
 
     /// <summary>Topmost primitive under a screen point: a marker's own centre stays the precise grab
     /// (nearest within a screen-constant radius), then a click anywhere on a marker's PAINTED sprite box

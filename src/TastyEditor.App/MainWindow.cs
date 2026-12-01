@@ -18,8 +18,8 @@ using TastyEditor.Core.Render;
 namespace TastyEditor.App;
 
 /// <summary>The slice-3 shell: Open… loads a level of any supported game (detection and
-/// decode live in Core), the viewport renders + navigates it, a levels dock toggles
-/// per-level visibility, an inspector edits the selected item's position, and Save writes
+/// decode live in Core), the viewport renders + navigates it, a layers dock toggles
+/// per-layer visibility, an inspector edits the selected item's position, and Save writes
 /// the model back through the byte-faithful codec with a live edit-localisation + re-decode
 /// report. Still code-only (no XAML) for a deterministic offline build.</summary>
 public sealed class MainWindow : Window, ITilemapHost
@@ -44,7 +44,13 @@ public sealed class MainWindow : Window, ITilemapHost
     private readonly InspectorPanel _inspector = new();
     private readonly AssetBrowserPanel _browser = new();
     private TabControl? _tabs;
-    private readonly TextBlock _status = new() { Margin = new Thickness(8, 4, 8, 4) };
+    private readonly TextBlock _status = new()
+    {
+        Margin = new Thickness(8, 4, 8, 4),
+        // A multi-selection line is base + "171 objects · 1 wall, 107 decorations, 66 entities · drag to
+        // move them together", which a narrow window cannot show whole; trimming beats clipping silently.
+        TextTrimming = System.Windows.TextTrimming.CharacterEllipsis,
+    };
 
     private LevelDoc? _doc;
     private ISpriteSource? _spriteSource;
@@ -59,6 +65,9 @@ public sealed class MainWindow : Window, ITilemapHost
     private TastyEditor.Core.Assets.Tp1SpriteResolver? _tp1Resolver;
     private static readonly Dictionary<string, EntityCatalogue> _defCatalog = new(StringComparer.OrdinalIgnoreCase);
     private EditClipboard? _clipboard;      // slice 6 copy/paste (single-slot, model-independent)
+    // 1.1.0: a group copy is a list of those clips, kept in its own slot so a single-object copy and a
+    // group copy never mix — pasting after a group copy must not resurrect one member on its own.
+    private EditClipboardSet? _clipboardSet;
     private readonly HistoryService _history = new();   // slice 7 undo/redo (byte-snapshot stack)
     private readonly RecentFiles _recent = new();        // slice 7 recent-files menu (persisted)
     private MenuItem? _undoItem, _redoItem;
@@ -66,6 +75,7 @@ public sealed class MainWindow : Window, ITilemapHost
     private MenuItem? _assocItem;                         // .bin association toggle, label reflects state
     private MenuItem? _alwaysSpritesItem;                 // S-D14 sprite-at-any-size view toggle
     private MenuItem? _themeItem;                          // R3 dark/light chrome toggle
+    private MenuItem? _boundsItem;                         // R5 follow-on: show the level-bounds frame
     private MenuItem? _modItem;                            // R6 top-level Mod menu (authoring)
     // R6 authoring: the mod project the editor currently saves into, when one is open. Mod creation
     // (this dev folder) is deliberately separate from mod loading (Manage mods), so nothing while
@@ -161,6 +171,11 @@ public sealed class MainWindow : Window, ITilemapHost
         _themeItem = new MenuItem { Header = "Dark theme", IsCheckable = true, IsChecked = Theme.IsDark };
         _themeItem.Click += (_, _) => SetTheme(_themeItem.IsChecked);
         view.Items.Add(_themeItem);
+        // R5 follow-on: show/hide the dashed playfield-edges frame the viewport draws from the loaded
+        // level's sidecar shell (persisted like the other view toggles).
+        _boundsItem = new MenuItem { Header = "Show level bounds", IsCheckable = true, IsChecked = _viewport.ShowLevelBounds };
+        _boundsItem.Click += (_, _) => { _viewport.ShowLevelBounds = _boundsItem.IsChecked; _recent.ShowLevelBounds = _boundsItem.IsChecked; };
+        view.Items.Add(_boundsItem);
 
         // Slice-6 object mutations + onion-skin, mirrored from the keyboard and the viewport's
         // right-click menu so there are three equivalent entry points for each command.
@@ -268,7 +283,7 @@ public sealed class MainWindow : Window, ITilemapHost
         // teaches itself) and the tray is only the fast path to the same handlers.
         var tray = BuildToolbar();
 
-        // Right dock: a tab control switching between the level tools (levels list +
+        // Right dock: a tab control switching between the level tools (layers list +
         // inspector, scrollable) and the S5-4 asset browser. Kept in one column so the
         // viewport stays dominant; the browser builds its thumbnails only when first shown.
         var side = new StackPanel();
@@ -282,7 +297,7 @@ public sealed class MainWindow : Window, ITilemapHost
         };
         var tabs = new TabControl();
         _tabs = tabs;
-        tabs.Items.Add(new TabItem { Header = "Level", Content = levelTab });
+        tabs.Items.Add(new TabItem { Header = "Layers", Content = levelTab });
         tabs.Items.Add(new TabItem { Header = "Assets", Content = _browser });
         tabs.SelectionChanged += (_, _) =>
         {
@@ -365,6 +380,15 @@ public sealed class MainWindow : Window, ITilemapHost
         _inspector.ApplyRotation = deg => _viewport.ApplySelectionRotation(deg);
         _inspector.ApplyFlip = (fx, fy) => ApplyFlip(fx, fy);
         _inspector.ApplySprite = ApplySpriteToSelection;
+        // 1.1.0 group card: the shell owns every write, so the card only reports intent. Move-by routes
+        // through the viewport's chain-ordered group lane; the four buttons are the same commands the
+        // menus and shortcuts run, which is why they grow their multi-selection branch once.
+        _inspector.MoveGroupBy = MoveSelectionBy;
+        _inspector.GroupCopy = CopySelection;
+        _inspector.GroupDuplicate = DuplicateSelection;
+        _inspector.GroupDelete = DeleteSelection;
+        _inspector.GroupMoveToLayer = MoveSelectionToLayer;
+        _inspector.GroupLayerNames = LayerNames;
         // TP2 field parity (D7): a scalar / colour / follow-path write lands in the model through
         // SceneProjector, then redraws + marks dirty + commits one coalesced undo step. These
         // deliberately do NOT re-Show the inspector (that would rebuild the box mid-type).
@@ -402,6 +426,7 @@ public sealed class MainWindow : Window, ITilemapHost
         };
 
         PreviewKeyDown += OnPreviewKeyDown;
+        PreviewKeyUp += OnPreviewKeyUp;      // 1.1.0: space+drag pan needs the release as well as the press
 
         // Slice-7 undo grouping: starting a press/drag closes the previous coalesced burst so a
         // new gesture is always its own undo step.
@@ -418,6 +443,8 @@ public sealed class MainWindow : Window, ITilemapHost
         // View options live in the same config file, so they are applied once the config is read.
         _viewport.AlwaysSprites = _recent.AlwaysSprites;
         if (_alwaysSpritesItem is not null) _alwaysSpritesItem.IsChecked = _recent.AlwaysSprites;
+        _viewport.ShowLevelBounds = _recent.ShowLevelBounds;
+        if (_boundsItem is not null) _boundsItem.IsChecked = _recent.ShowLevelBounds;
 
         SetStatus("Open a level file (TP2 / Tasty Blue / Forever / Final Bite / Tasty Planet), or drag one onto this window.");
 
@@ -553,6 +580,7 @@ public sealed class MainWindow : Window, ITilemapHost
             _doc = doc;
             _entityDefs = defs;
             _viewport.SetLevel(doc);
+            _viewport.ReloadLevelBounds();   // re-read the sidecar shell so the on-canvas frame matches
             _viewport.SetSpriteSource(sprites);
             _browser.SetSource(sprites);
             _spriteSource = sprites;
@@ -601,7 +629,7 @@ public sealed class MainWindow : Window, ITilemapHost
             MarkClean();
             HideStartScreen();                        // R3: a level is open, retire the start screen
             ApplyGameIcon(doc.Profile.Key);           // R7: the window now carries that family's tile
-            SetStatus($"{doc.GameLabel}  ·  {doc.FileName}  ·  {doc.LayerCount} level(s), {doc.Scene.Count} objects");
+            SetStatus($"{doc.GameLabel}  ·  {doc.FileName}  ·  {UiText.Counted(doc.LayerCount, "layer")}, {doc.Scene.Count} objects");
         }
         catch (Exception ex)
         {
@@ -940,7 +968,7 @@ public sealed class MainWindow : Window, ITilemapHost
             _doc.Reproject();
             _viewport.SetScene(_doc.Scene);
             _viewport.SelectNearestCross(SceneKind.Entity, layer, at);
-            _inspector.Show(_viewport.SelectedElement);
+            ShowSelection();
         }
         else
         {
@@ -1090,7 +1118,7 @@ public sealed class MainWindow : Window, ITilemapHost
         _doc.Reproject();
         _viewport.SetScene(_doc.Scene);
         if (reselect is not null) _viewport.SelectTp1Path(reselect);
-        _inspector.Show(_viewport.SelectedElement);
+        ShowSelection();
         Changed?.Invoke();      // keep the modeless tilemap window in sync
         if (status is not null) SetStatus(status);
     }
@@ -1321,8 +1349,11 @@ public sealed class MainWindow : Window, ITilemapHost
         {
             var cells = new List<TileCell>();
             foreach (var t in layer.Kids("tile"))
+                // Exactly the tile transform SceneProjector.ProjectTp1 draws with, so the panel and the
+                // viewport can never disagree: the raw flip flags, and the scene's clockwise turn (the
+                // negated authored angle).
                 cells.Add(new TileCell(t.Get("name") ?? "null", t.Get("flipx") == "true",
-                                       t.Get("flipy") != "true", t.Num("angle") ?? 0));
+                                       t.Get("flipy") == "true", -(t.Num("angle") ?? 0)));
             list.Add(new TileLayerInfo(idx, layer.Int("tileswide") ?? 0, layer.Int("tileshigh") ?? 0,
                                        layer.Num("tilewidth") ?? 256, layer.Num("tileheight") ?? 256, cells));
             idx++;
@@ -1442,7 +1473,7 @@ public sealed class MainWindow : Window, ITilemapHost
             _doc.Reproject();
             _viewport.SetScene(_doc.Scene);
             _viewport.SelectNearestCross(kind, layer, at);
-            _inspector.Show(_viewport.SelectedElement);
+            ShowSelection();
         }
         else SceneProjector.RefreshRender(cr);
         CommitTp2();
@@ -1516,7 +1547,7 @@ public sealed class MainWindow : Window, ITilemapHost
             _viewport.SetScene(_doc.Scene);
             _viewport.SelectNearestCross(SceneKind.Entity, layer, at);
             _inspector.InvalidateTail();
-            _inspector.Show(_viewport.SelectedElement);
+            ShowSelection();
         }
         else
         {
@@ -1593,7 +1624,7 @@ public sealed class MainWindow : Window, ITilemapHost
             _doc.Reproject();
             _viewport.SetScene(_doc.Scene);
             _viewport.SelectNearestCross(SceneKind.Deco, layer, at);
-            _inspector.Show(_viewport.SelectedElement);
+            ShowSelection();
         }
         else
         {
@@ -1614,6 +1645,16 @@ public sealed class MainWindow : Window, ITilemapHost
         bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
         bool alt = (Keyboard.Modifiers & ModifierKeys.Alt) != 0;
         bool inText = Keyboard.FocusedElement is TextBox;
+
+        // 1.1.0: Space is the pan modifier, so a left-drag on empty space is free to mean marquee. It
+        // is reported to the viewport (which flips the cursor) rather than handled here, and never
+        // stolen while a text field has the caret — Space must still type a space.
+        if (e.Key == Key.Space && !inText && !ctrl && !alt)
+        {
+            _viewport.SpacePan = true;
+            if (_doc is not null) e.Handled = true;    // stop the focused button from being "clicked"
+            return;
+        }
 
         if (ctrl && e.Key == Key.S) { if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0) SaveInPlace(); else SaveLevel(); e.Handled = true; return; }
         // Undo/redo fire even outside the doc-null guard below, but need a document; guarded inside.
@@ -1658,6 +1699,13 @@ public sealed class MainWindow : Window, ITilemapHost
         }
     }
 
+    /// <summary>The other half of the 1.1.0 space+drag pan: releasing Space hands the left button back
+    /// to the marquee and restores the arrow cursor.</summary>
+    private void OnPreviewKeyUp(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Space) _viewport.SpacePan = false;
+    }
+
     /// <summary>Every length-changing edit invalidates the projected handles (an f4/f5 block
     /// splice shifts later byte offsets; a chained deco/entity delta moved), so the shared
     /// post-op path re-projects the scene, swaps it into the viewport, re-selects the object the
@@ -1672,9 +1720,58 @@ public sealed class MainWindow : Window, ITilemapHost
         _doc.Reproject();
         _viewport.SetScene(_doc.Scene);
         _viewport.SelectLastOfKind(kind, layer);
-        _inspector.Show(_viewport.SelectedElement);
+        ShowSelection();
         UpdateHistoryUI();
         SetStatus(status);
+    }
+
+    /// <summary>The 1.1.0 form of <see cref="AfterMutation"/> for a batch op: instead of selecting the
+    /// last record of one kind, it re-anchors the viewport's selection on the members the edit produced
+    /// (a duplicate: its copies) or on the members that survived (a move). Whatever no longer projects
+    /// just drops out of the set. Still exactly one undo step for the whole batch.</summary>
+    private void AfterBatch(string status, IReadOnlyList<object?> restoreKeys)
+    {
+        if (_doc is null) return;
+        _doc.Dirty = true;
+        MarkDirty();
+        _history.Commit(_doc);
+        _doc.Reproject();
+        _viewport.SetScene(_doc.Scene);
+        _viewport.SelectByKeys(restoreKeys);
+        ShowSelection();
+        UpdateHistoryUI();
+        SetStatus(status);
+    }
+
+    /// <summary>The inspector's group-card Move-by: one chain-ordered write for the whole selection,
+    /// then dirty + one coalesced undo step. The viewport's own drag raises <see cref="OnEdited"/> on
+    /// release instead, so the two lanes never commit twice for one gesture.</summary>
+    private int MoveSelectionBy(double dx, double dy)
+    {
+        if (_doc is null) return 0;
+        int n = _viewport.MoveSelectionBy(dx, dy);
+        if (n == 0) return 0;
+        _doc.Dirty = true;
+        MarkDirty();
+        _history.Commit(_doc, "group", 0.5);
+        UpdateHistoryUI();
+        SetStatus($"Moved {n} object{(n == 1 ? "" : "s")} (save to write)");
+        return n;
+    }
+
+    /// <summary>Names for the inspector's group-card layer picker, in the same words the context menu
+    /// and the layer dock use so the three never disagree.</summary>
+    private List<string> LayerNames() => UiText.LayerNames(_doc?.LayerCount ?? 0);
+
+    /// <summary>Send the viewport's selection to the inspector: the ordinary per-object card for
+    /// nothing or one object, the group card for a set. Every former direct
+    /// <c>_inspector.Show(_viewport.SelectedElement)</c> call goes through here, which is what keeps a
+    /// multi-selection from leaving the panel editing whichever member happens to be the anchor.</summary>
+    private void ShowSelection()
+    {
+        if (_viewport.SelectionRecords > 1)
+            _inspector.ShowGroup(_viewport.SelectedElements(), _viewport.SelectedElement);
+        else _inspector.Show(_viewport.SelectedElement);
     }
 
     /// <summary>The model record behind a projected selection. <c>Source</c> lives on the concrete
@@ -1691,21 +1788,47 @@ public sealed class MainWindow : Window, ITilemapHost
     private void CopySelection()
     {
         if (_doc is null) return;
+        if (_viewport.SelectionRecords > 1) { CopyGroup(); return; }
         var src = SourceOf(_viewport.SelectedElement);
         var clip = EditOps.Copy(_doc.Model, src);
         if (clip is null) { SetStatus("Can't copy this \u2014 it is a type of object the editor can't duplicate yet."); return; }
         _clipboard = clip;
-        SetStatus($"Copied {UiText.Kind(MapKind(clip.Kind))} on level {clip.Layer + 1}");
+        _clipboardSet = null;      // a lone copy supersedes a group copy, so Ctrl+V stays predictable
+        SetStatus($"Copied {UiText.Kind(MapKind(clip.Kind))} on {UiText.Layer(clip.Layer)}");
+    }
+
+    /// <summary>Copy the whole selection: one clip per member that has a byte-faithful copy path, kept
+    /// together as a set so a group paste preserves the arrangement instead of dumping one record.</summary>
+    private void CopyGroup()
+    {
+        var srcs = _viewport.SelectedSources();
+        var set = EditOps.CopyAll(_doc!.Model, srcs);
+        if (set is null) { SetStatus("Can't copy these \u2014 none is a type of object the editor can duplicate yet."); return; }
+        _clipboardSet = set;
+        _clipboard = null;
+        int skipped = srcs.Count - set.Entries.Count;
+        SetStatus($"Copied {set.Entries.Count} objects" + (skipped > 0 ? $" \u2014 {skipped} can't be copied yet" : ""));
     }
 
     private void PasteClipboard()
     {
         if (_doc is null) return;
-        if (_clipboard is null) { SetStatus("Nothing to paste \u2014 copy or duplicate an object first."); return; }
-        var (kind, layer) = (_clipboard.Kind, _clipboard.Layer);
+        if (_clipboard is null && _clipboardSet is null) { SetStatus("Nothing to paste \u2014 copy or duplicate an object first."); return; }
+        if (_clipboardSet is { Entries.Count: > 0 }) { PasteGroup(); return; }
+        var (kind, layer) = (_clipboard!.Kind, _clipboard.Layer);
         var r = EditOps.Paste(_doc.Model, _clipboard);
         if (r != EditResult.Done) { SetStatus($"Couldn't paste \u2014 {Describe(r)}"); return; }
         AfterMutation(MapKind(kind), Math.Clamp(layer, 0, Math.Max(0, _doc.LayerCount - 1)), $"Pasted {UiText.Kind(MapKind(kind))}");
+    }
+
+    /// <summary>Paste a copied group. Each entry re-anchors on its own source position, so the copies
+    /// land in the same arrangement <see cref="EditOps.DupOffset"/> away rather than stacked on one
+    /// point, and the selection moves onto the new copies so the next drag acts on what you see.</summary>
+    private void PasteGroup()
+    {
+        var r = EditOps.PasteAll(_doc!.Model, _clipboardSet, out var created);
+        if (r != EditResult.Done) { SetStatus($"Couldn't paste \u2014 {Describe(r)}"); return; }
+        AfterBatch($"Pasted {created.Count} objects", created);
     }
 
     private void DuplicateSelection()
@@ -1713,6 +1836,13 @@ public sealed class MainWindow : Window, ITilemapHost
         if (_doc is null) return;
         var sel = _viewport.SelectedElement;
         if (sel is null) { SetStatus("Nothing selected \u2014 select an object to duplicate first."); return; }
+        if (_viewport.SelectionRecords > 1)
+        {
+            var gr = EditOps.DuplicateAll(_doc.Model, _viewport.SelectedSources(), out var created);
+            if (gr != EditResult.Done) { SetStatus($"Couldn't duplicate the group \u2014 {Describe(gr)}"); return; }
+            AfterBatch($"Duplicated {created.Count} objects beside the originals", created);
+            return;
+        }
         var r = EditOps.Duplicate(_doc.Model, SourceOf(sel));
         if (r != EditResult.Done) { SetStatus($"Couldn't duplicate \u2014 {Describe(r)}"); return; }
         AfterMutation(sel.Kind, sel.Layer, $"Duplicated {UiText.Kind(sel.Kind)} beside the original");
@@ -1723,6 +1853,22 @@ public sealed class MainWindow : Window, ITilemapHost
         if (_doc is null) return;
         var sel = _viewport.SelectedElement;
         if (sel is null) { SetStatus("nothing selected to delete"); return; }
+        if (_viewport.SelectionRecords > 1)
+        {
+            // Each chain is walked from its tail, so a raw-span handle's record index is still the
+            // right record when its turn comes (ascending would delete a neighbour instead).
+            int n = EditOps.DeleteAll(_doc.Model, _viewport.SelectedSources());
+            if (n == 0) { SetStatus("Couldn't delete \u2014 none of these is a type of object the editor can delete yet."); return; }
+            _doc.Dirty = true;
+            MarkDirty();
+            _history.Commit(_doc);
+            _doc.Reproject();
+            _viewport.SetScene(_doc.Scene);        // SetScene clears the (now dangling) set
+            _inspector.Show(null);
+            UpdateHistoryUI();
+            SetStatus($"Deleted {n} objects");
+            return;
+        }
         var r = EditOps.Delete(_doc.Model, SourceOf(sel));
         if (r != EditResult.Done) { SetStatus($"delete: {Describe(r)}"); return; }
         _doc.Dirty = true;
@@ -1735,7 +1881,7 @@ public sealed class MainWindow : Window, ITilemapHost
         SetStatus($"Deleted {UiText.Kind(sel.Kind)}");
     }
 
-    /// <summary>Move the selected record to another level (copy → paste-into-layer → delete
+    /// <summary>Move the selected record to another layer (copy → paste-into-layer → delete
     /// original). The kind/layer for re-selection come from the pre-move selection; the pasted
     /// clone is the last record of that kind in the destination layer.</summary>
     private void MoveSelectionToLayer(int targetLayer)
@@ -1743,9 +1889,19 @@ public sealed class MainWindow : Window, ITilemapHost
         if (_doc is null) return;
         var sel = _viewport.SelectedElement;
         if (sel is null) { SetStatus("Nothing selected \u2014 select an object to move first."); return; }
+        if (_viewport.SelectionRecords > 1)
+        {
+            var keys = _viewport.SelectedKeys();
+            int n = EditOps.MoveToLayerAll(_doc.Model, _viewport.SelectedSources(), targetLayer);
+            if (n == 0) { SetStatus("Couldn't move these \u2014 none is a type of object the editor can copy yet."); return; }
+            // The moved members live in the destination layer now, so their old keys are gone; re-anchoring
+            // keeps whatever was already on the target layer selected and drops the rest.
+            AfterBatch($"Moved {n} objects to {UiText.Layer(targetLayer)}", keys);
+            return;
+        }
         var r = EditOps.MoveToLayer(_doc.Model, SourceOf(sel), targetLayer);
         if (r != EditResult.Done) { SetStatus($"Couldn't move \u2014 {Describe(r)}"); return; }
-        AfterMutation(sel.Kind, targetLayer, $"Moved {UiText.Kind(sel.Kind)} to level {targetLayer + 1}");
+        AfterMutation(sel.Kind, targetLayer, $"Moved {UiText.Kind(sel.Kind)} to {UiText.Layer(targetLayer)}");
     }
 
     /// <summary>Add a brand-new entity at a world point (S-D10).</summary>
@@ -1774,7 +1930,7 @@ public sealed class MainWindow : Window, ITilemapHost
         var r = EntitySpawn.Add(_doc.Model, dlg.Layer, at.X, at.Y, dlg.TypeName, _entityDefs, out string? detail);
         if (r != EditResult.Done) { SetStatus($"Can't add entity \u2014 {(detail ?? Describe(r))}"); return; }
         AfterMutation(SceneKind.Entity, dlg.Layer,
-            $"Added {dlg.TypeName} on level {dlg.Layer + 1} \u00b7 {detail}");
+            $"Added {dlg.TypeName} on {UiText.Layer(dlg.Layer)} \u00b7 {detail}");
     }
 
     // ---------------------------------------------- R5 tp1 create (new object) --
@@ -1797,10 +1953,10 @@ public sealed class MainWindow : Window, ITilemapHost
             return;
         }
         string? prefill = (_viewport.SelectedElement as SceneCross)?.SpriteName;
-        var dlg = new Panels.NewTp1EmitterWindow(_tp1Resolver?.EntityNames, at.X, -at.Y, prefill) { Owner = this };
+        var dlg = new Panels.NewTp1EmitterWindow(_tp1Resolver?.EntityNames, at.X, at.Y, prefill) { Owner = this };
         if (dlg.ShowDialog() != true) return;
-        // Data space is Y-up; the scene point came back Y-down, so negate it for the stored posy.
-        var created = Tp1Edit.NewEmitter(lv, dlg.EmitterType, dlg.EntityDef, at.X, -at.Y);
+        // TP1 stores positions in the scene's own Y-DOWN sense, so the view point is the stored posy.
+        var created = Tp1Edit.NewEmitter(lv, dlg.EmitterType, dlg.EntityDef, at.X, at.Y);
         if (created is null) { SetStatus("Couldn't add a spawner here."); return; }
         AfterTp1Create(created, $"Added a {dlg.EmitterType} spawner for {dlg.EntityDef}");
     }
@@ -1812,7 +1968,7 @@ public sealed class MainWindow : Window, ITilemapHost
         if (_doc is null) return;
         if (_doc.Model is not Tp1Level lv) return;
         var at = _viewport.ViewCentreWorld;
-        var created = Tp1Edit.NewGoo(lv, at.X, -at.Y);
+        var created = Tp1Edit.NewGoo(lv, at.X, at.Y);
         if (created is null) { SetStatus("Couldn't add a player start."); return; }
         AfterTp1Create(created, "Added a player start");
     }
@@ -1831,7 +1987,7 @@ public sealed class MainWindow : Window, ITilemapHost
         _doc.Reproject();
         _viewport.SetScene(_doc.Scene);
         _viewport.SelectTp1Path(path);
-        _inspector.Show(_viewport.SelectedElement);
+        ShowSelection();
         SetStatus($"{status} \u2014 Ctrl+Z to undo, save to write");
     }
 
@@ -1852,7 +2008,7 @@ public sealed class MainWindow : Window, ITilemapHost
         var r = EditOps.NewRecord(_doc.Model, kind, layer, atw, out _, null);
         if (r == EditResult.NotSupported) { SetStatus($"A {UiText.Kind(kind)} doesn't fit this type of level."); return; }
         if (r != EditResult.Done) { SetStatus($"Can't add {UiText.Kind(kind)} — {Describe(r)}"); return; }
-        AfterMutation(kind, layer, $"Added {UiText.Kind(kind)} on level {layer + 1}");
+        AfterMutation(kind, layer, $"Added {UiText.Kind(kind)} on {UiText.Layer(layer)}");
     }
 
     /// <summary>Whether the open level's family can hold a new object of this kind at all. A kind a
@@ -2002,7 +2158,13 @@ public sealed class MainWindow : Window, ITilemapHost
     {
         if (_doc is null) return;
         bool hasSel = _viewport.SelectedElement is not null;
-        bool hasClip = _clipboard is not null;
+        bool hasClip = _clipboard is not null || _clipboardSet is { Entries.Count: > 0 };
+        // 1.1.0: the four mutation commands act on the whole set, so a menu opened on a group says how
+        // many objects it will touch rather than implying it means the one object under the cursor. The
+        // count is the record count, matching the card and the status line: a wall drawn as three
+        // shapes is one object to delete, not three.
+        int nSel = _viewport.SelectionRecords;
+        string Count(string word) => nSel > 1 ? $"{word} {nSel}" : word;
         var cm = new ContextMenu();
 
         var mUndo = new MenuItem { Header = "Undo", InputGestureText = "Ctrl+Z", IsEnabled = _history.CanUndo };
@@ -2013,13 +2175,13 @@ public sealed class MainWindow : Window, ITilemapHost
         cm.Items.Add(mRedo);
         cm.Items.Add(new Separator());
 
-        var mDup = new MenuItem { Header = "Duplicate", IsEnabled = hasSel };
+        var mDup = new MenuItem { Header = Count("Duplicate"), IsEnabled = hasSel };
         mDup.Click += (_, _) => DuplicateSelection();
-        var mDel = new MenuItem { Header = "Delete", IsEnabled = hasSel };
+        var mDel = new MenuItem { Header = Count("Delete"), IsEnabled = hasSel };
         mDel.Click += (_, _) => DeleteSelection();
-        var mCopy = new MenuItem { Header = "Copy", IsEnabled = hasSel };
+        var mCopy = new MenuItem { Header = Count("Copy"), IsEnabled = hasSel };
         mCopy.Click += (_, _) => CopySelection();
-        var mPaste = new MenuItem { Header = "Paste", IsEnabled = hasClip };
+        var mPaste = new MenuItem { Header = hasClip && nSel > 1 ? $"Paste {(_clipboardSet?.Entries.Count ?? 1)}" : "Paste", IsEnabled = hasClip };
         mPaste.Click += (_, _) => PasteClipboard();
         cm.Items.Add(mDup);
         cm.Items.Add(mDel);
@@ -2064,12 +2226,18 @@ public sealed class MainWindow : Window, ITilemapHost
 
         if (hasSel && _doc.LayerCount > 1)
         {
+            // Which layers the selection already occupies. A group spanning two layers must still offer
+            // both — each holds members that would move — whereas a lone object keeps refusing its own
+            // layer, exactly as before.
+            var onLayers = new HashSet<int>();
+            foreach (var el in _viewport.SelectedElements()) onLayers.Add(el.Layer);
             cm.Items.Add(new Separator());
-            var move = new MenuItem { Header = "Move to level" };
+            var move = new MenuItem { Header = Count("Move to layer") };
             for (int li = 0; li < _doc.LayerCount; li++)
             {
                 int target = li;
-                var mi = new MenuItem { Header = $"Level {li + 1}", IsEnabled = li != _viewport.SelectedElement!.Layer };
+                bool wouldMove = onLayers.Count > 1 || !onLayers.Contains(target);
+                var mi = new MenuItem { Header = UiText.Layer(li), IsEnabled = wouldMove };
                 mi.Click += (_, _) => MoveSelectionToLayer(target);
                 move.Items.Add(mi);
             }
@@ -2080,7 +2248,7 @@ public sealed class MainWindow : Window, ITilemapHost
         var insp = new MenuItem { Header = "Edit in inspector ▸", IsEnabled = hasSel };
         insp.Click += (_, _) =>
         {
-            _inspector.Show(_viewport.SelectedElement);
+            ShowSelection();     // a group keeps its group card; a single object its own fields
             if (_tabs is not null) _tabs.SelectedIndex = 0;
         };
         cm.Items.Add(insp);
@@ -2103,6 +2271,9 @@ public sealed class MainWindow : Window, ITilemapHost
         string? mlDir = _doc is null ? null : System.IO.Path.Combine(
             System.IO.Path.GetDirectoryName(_doc.Path) ?? "", "multilevels");
         var w = new Panels.MultiLevelWindow(stageName, mlDir) { Owner = this };
+        // When the panel applies a stage's shell bounds, re-read the viewport's frame so it tracks the
+        // edit live when that stage is the level currently open (a no-op visual otherwise).
+        w.BoundsChanged = () => _viewport.ReloadLevelBounds();
         w.ShowDialog();
     }
 
@@ -2296,10 +2467,14 @@ public sealed class MainWindow : Window, ITilemapHost
 
     private void OnSelection(string description)
     {
-        _inspector.Show(_viewport.SelectedElement);
-        SetStatus(string.IsNullOrEmpty(description)
+        ShowSelection();
+        // The selection line is a suffix on the level line and must never become the base: routing it
+        // through SetStatus folded each description into _baseStatus, so every later selection change
+        // appended another one and the current one (a group's, which is long) scrolled past the clipped
+        // end of the bar — the status then kept naming the PREVIOUS selection.
+        _status.Text = string.IsNullOrEmpty(description)
             ? _baseStatus
-            : $"{_baseStatus}   —   {description}");
+            : $"{_baseStatus}   —   {description}";
     }
 
     private void OnEdited()
@@ -2307,7 +2482,7 @@ public sealed class MainWindow : Window, ITilemapHost
         if (_doc is null) return;
         _doc.Dirty = true;
         MarkDirty();
-        _inspector.Show(_viewport.SelectedElement);
+        ShowSelection();
         _history.Commit(_doc);                 // drag-move / inspector position write landed
         UpdateHistoryUI();
     }

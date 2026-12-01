@@ -34,17 +34,17 @@ public sealed class NewEntityWindow : Window
     private readonly TextBlock _hint = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) };
     private TextBlock _lands = new();
 
-    /// <summary>The landing line, restated whenever the level changes so it never lies about where
+    /// <summary>The landing line, restated whenever the layer changes so it never lies about where
     /// the entity will appear (f4/f5 chain the position off the section's last record, so the
     /// absolute point is what the author cares about, not the delta that gets written).</summary>
-    private void SayLands() => _lands.Text = $"Lands at ({_x:0.#}, {_y:0.#}) on Level {Layer + 1}.";
+    private void SayLands() => _lands.Text = $"Lands at ({_x:0.#}, {_y:0.#}) on {UiText.Layer(Layer)}.";
     private readonly Button _ok;
     private readonly double _x, _y;
 
     /// <summary>The accepted type name (trimmed), valid only after <c>DialogResult == true</c>.</summary>
     public string TypeName { get; private set; } = "";
 
-    /// <summary>The level (the editor's own term for a layer) the entity is added to.</summary>
+    /// <summary>The layer of the open level that the entity is added to.</summary>
     public int Layer { get; private set; }
 
     public NewEntityWindow(EntityCatalogue? cat, int layerCount, int layer, double x, double y, string? prefill)
@@ -84,8 +84,8 @@ public sealed class NewEntityWindow : Window
 
         if (layerCount > 1)
         {
-            form.Children.Add(Heading("Level"));
-            for (int i = 0; i < layerCount; i++) _layer.Items.Add($"Level {i + 1}");
+            form.Children.Add(Heading("Layer"));
+            for (int i = 0; i < layerCount; i++) _layer.Items.Add(UiText.Layer(i));
             _layer.SelectedIndex = Layer;
             _layer.SelectionChanged += (_, _) =>
             {

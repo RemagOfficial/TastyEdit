@@ -401,8 +401,8 @@ public static class SceneProjector
             case Tp1Handle th when Tp1Pairs(th) is { } ps:
                 foreach (var pr in ps)
                 {
-                    list.Add(new PointD(pr.Num("x1") ?? 0, -(pr.Num("y1") ?? 0)));
-                    list.Add(new PointD(pr.Num("x2") ?? 0, -(pr.Num("y2") ?? 0)));
+                    list.Add(new PointD(pr.Num("x1") ?? 0, pr.Num("y1") ?? 0));
+                    list.Add(new PointD(pr.Num("x2") ?? 0, pr.Num("y2") ?? 0));
                 }
                 break;
         }
@@ -427,7 +427,7 @@ public static class SceneProjector
                 WritePathSpline(pe, sps); WritePathBox(pe, px, py, ex, ey); return true;
             case Tp1Handle th when Tp1Pairs(th) is { } ps && pi >= 0 && pi < ps.Count * 2:
                 // One anchor maps to a pair's start or end; the segment's own handles (coef*) stay.
-                Tp1Edit.SetPairPoint(ps[pi / 2], pi % 2, world.X, -world.Y);
+                Tp1Edit.SetPairPoint(ps[pi / 2], pi % 2, world.X, world.Y);
                 return true;
             default: return false;
         }
@@ -482,7 +482,7 @@ public static class SceneProjector
                 if (created is null) { insertedAt = -1; return false; }
                 var pairs = th.Node!.Children.FindAll(c => c.Tag == "pair");
                 var prev = pairs.Count >= 2 ? pairs[pairs.Count - 2] : null;
-                Tp1Edit.SetPairCoords(created, prev?.Num("x2"), prev?.Num("y2"), world.X, -world.Y);
+                Tp1Edit.SetPairCoords(created, prev?.Num("x2"), prev?.Num("y2"), world.X, world.Y);
                 insertedAt = pairs.Count * 2 - 1;
                 return true;
             }
@@ -1008,7 +1008,8 @@ public static class SceneProjector
     // raw-span games (Tasty Blue, Forever, Final Bite) route to the fixed-width byte patches in
     // TbEdit / ElemEdit. Every key maps to a length-preserving edit, so the same five-joint lane
     // (model source -> accessor -> inspector row -> MainWindow apply -> coalesced commit) drives
-    // all four games. Keys: "mass", "prio" (entity); "dsize" (deco); plus TP2-only "persist",
+    // all four games. Keys: "mass", "prio" (entity); "dsize" (deco uniform multiplier), plus the
+    // deco per-axis scales "dsizew" / "dsizeh" (the pair the format really stores); plus TP2-only "persist",
     // "emit_*", "dprio". Colour is a separate RGBA channel set.
 
     public static bool IsFieldEntity(object? s) => s is Tp2Entity or TbEntity or EntityEditHandle;
@@ -1019,28 +1020,46 @@ public static class SceneProjector
     /// typed re-serialiser; the raw-span families carry them in a per-prefab variable tail (the
     /// oracle's <c>entity_full_body</c> gate), so the inspector hides those rows for them.</summary>
     public static bool SupportsBehaviour(object? s) => s is Tp2Entity;
+
+    /// <summary>Read one decoration axis scale (raw / DIM_BASE) through the unified key set:
+    /// <c>dsizew</c> / <c>dsizeh</c>, the pair the format really stores. Null for a non-deco.</summary>
+    public static double? FieldDecoAxis(object? s, bool horizontal) =>
+        FieldDecoAxes(s) is (double w, double h) ? (horizontal ? w : h) : null;
+
     /// <summary>Per-decoration priority is only surfaced on TP2 (its codec stores a typed
     /// PriorityTotal); the other families carry a delta the oracle does not expose.</summary>
     public static bool SupportsDecoPriority(object? s) => s is Tp2Deco;
 
-    public static double? FieldGet(object? s, string key) => s switch
+    public static double? FieldGet(object? s, string key) => key switch
     {
-        Tp2Entity or Tp2Deco => Tp2ScalarGet(s, key),
-        TbEntity e => key switch { "mass" => TbEdit.EntityMass(e), "prio" => TbEdit.EntityPriority(e), _ => null },
-        TbDeco d => key == "dsize" ? TbEdit.DecoSize(d) : null,
-        EntityEditHandle eh => key switch { "mass" => ElemEdit.EntityMass(eh), "prio" => ElemEdit.EntityPriority(eh), _ => null },
-        DecoEditHandle dh => key == "dsize" ? ElemEdit.DecoSize(dh) : null,
-        _ => null,
+        "dsizew" => FieldDecoAxis(s, horizontal: true),
+        "dsizeh" => FieldDecoAxis(s, horizontal: false),
+        _ => s switch
+        {
+            Tp2Entity or Tp2Deco => Tp2ScalarGet(s, key),
+            TbEntity e => key switch { "mass" => TbEdit.EntityMass(e), "prio" => TbEdit.EntityPriority(e), _ => null },
+            TbDeco d => key == "dsize" ? TbEdit.DecoSize(d) : null,
+            EntityEditHandle eh => key switch { "mass" => ElemEdit.EntityMass(eh), "prio" => ElemEdit.EntityPriority(eh), _ => null },
+            DecoEditHandle dh => key == "dsize" ? ElemEdit.DecoSize(dh) : null,
+            _ => null,
+        },
     };
 
-    public static bool FieldSet(object? s, string key, double v) => s switch
+    public static bool FieldSet(object? s, string key, double v) => key switch
     {
-        Tp2Entity or Tp2Deco => Tp2ScalarSet(s, key, v),
-        TbEntity e => key switch { "mass" => TbEdit.SetEntityMass(e, v), "prio" => TbEdit.SetEntityPriority(e, (int)Math.Round(v)), _ => false },
-        TbDeco d => key == "dsize" && TbEdit.SetDecoSize(d, v),
-        EntityEditHandle eh => key switch { "mass" => ElemEdit.SetEntityMass(eh, v), "prio" => ElemEdit.SetEntityPriority(eh, (int)Math.Round(v)), _ => false },
-        DecoEditHandle dh => key == "dsize" && ElemEdit.SetDecoSize(dh, v),
-        _ => false,
+        // A single deco axis commits through the pair write, leaving the other axis exactly where
+        // the record has it — the per-axis lane the R2 Shift-drag grip already uses.
+        "dsizew" when FieldDecoAxes(s) is (double _, double h0) => FieldSetDecoAxes(s, v, h0),
+        "dsizeh" when FieldDecoAxes(s) is (double w0, double _) => FieldSetDecoAxes(s, w0, v),
+        _ => s switch
+        {
+            Tp2Entity or Tp2Deco => Tp2ScalarSet(s, key, v),
+            TbEntity e => key switch { "mass" => TbEdit.SetEntityMass(e, v), "prio" => TbEdit.SetEntityPriority(e, (int)Math.Round(v)), _ => false },
+            TbDeco d => key == "dsize" && TbEdit.SetDecoSize(d, v),
+            EntityEditHandle eh => key switch { "mass" => ElemEdit.SetEntityMass(eh, v), "prio" => ElemEdit.SetEntityPriority(eh, (int)Math.Round(v)), _ => false },
+            DecoEditHandle dh => key == "dsize" && ElemEdit.SetDecoSize(dh, v),
+            _ => false,
+        },
     };
 
     public static byte[]? FieldColorGet(object? s) => s switch
@@ -1553,18 +1572,25 @@ public static class SceneProjector
 
     // ------------------------------------------------------------ tp1 ------
     //
-    // Tasty Planet 1 stores positions in a Y-UP world (the base tk editor draws with
-    // dy = -py * zoom); the scene here is Y-DOWN, so every tp1 projection negates Y and
-    // MoveTp1 negates the incoming scene delta to stay inverse-consistent. Source on every
+    // Tasty Planet 1 stores positions in the same Y-DOWN sense this scene uses: the level is
+    // centred on the origin (x in [-width/2, width/2], y in [-height/2, height/2]), its tile
+    // grid is laid row-major from the TOP-LEFT, and no tp1 projection negates Y. Source on every
     // cross / line is the verbatim <see cref="Tp1Node"/>, so a drag routes through
     // <see cref="Tp1Edit"/>'s span-localised writes and the inspector re-reads the same node.
+    //
+    // The base tk editor draws with dy = -py * zoom and blits every tile through
+    // transpose_v. That is a global vertical mirror of what the game shows — the two readings
+    // connect the shipped road / track networks equally well, so only the game itself can pick,
+    // and it picks this one (mirrored tile art is not something an engine does to upright
+    // scenery). Copying the tk editor is what left TP1 levels upside down here.
     private static SceneGeometry ProjectTp1(Tp1Level t1)
     {
         var g = new SceneGeometry();
         var root = t1.Root;
         double w = root.Num("width") ?? 4000, h = root.Num("height") ?? 4000;
         double l = root.Num("left") ?? -w / 2, r = root.Num("right") ?? w / 2;
-        double top = root.Num("top") ?? h / 2, bot = root.Num("bottom") ?? -h / 2;
+        // Scene y of the level's own top and bottom edges (no shipped level overrides them).
+        double top = root.Num("top") ?? -h / 2, bot = root.Num("bottom") ?? h / 2;
 
         // The level's own settings (its attributes live on <level>) are edited from the dedicated
         // Level properties window, not a viewport element — so no placeholder cross is projected here
@@ -1580,7 +1606,7 @@ public static class SceneProjector
             g.Crosses.Add(new SceneCross
             {
                 Kind = SceneKind.Entity, Label = "goo", Layer = 0, Source = new Tp1Handle(t1, goo),
-                At = new PointD(goo.Num("x") ?? 0, -(goo.Num("y") ?? 0)), SpriteName = "greygoo",
+                At = new PointD(goo.Num("x") ?? 0, goo.Num("y") ?? 0), SpriteName = "greygoo",
                 Mass = goo.Num("area") ?? 1.0,
                 IsGoo = true,
                 ZOrder = ZEntity(tileLayerCount, entIdx++),
@@ -1600,8 +1626,8 @@ public static class SceneProjector
                     var pts = new List<PointD>();
                     foreach (var pr in ctrl.Kids("pair"))
                     {
-                        pts.Add(new PointD(pr.Num("x1") ?? 0, -(pr.Num("y1") ?? 0)));
-                        pts.Add(new PointD(pr.Num("x2") ?? 0, -(pr.Num("y2") ?? 0)));
+                        pts.Add(new PointD(pr.Num("x1") ?? 0, pr.Num("y1") ?? 0));
+                        pts.Add(new PointD(pr.Num("x2") ?? 0, pr.Num("y2") ?? 0));
                     }
                     if (pts.Count >= 2)
                     {
@@ -1617,11 +1643,11 @@ public static class SceneProjector
             // staging grid OUTSIDE the level bounds, so it stays editable without covering play space.
             PointD at;
             if (pathPts is not null) at = pathPts[0];
-            else if (em.Num("posx") is double px) at = new PointD(px, -(em.Num("posy") ?? 0));
+            else if (em.Num("posx") is double px) at = new PointD(px, em.Num("posy") ?? 0);
             else if (em.Child("left") is not null || em.Child("right") is not null ||
                      em.Child("top") is not null || em.Child("bottom") is not null)
                 at = SideEdgePoint(em, l, r, top, bot);
-            else at = StagePoint(staged++, l, r, -top, -bot);
+            else at = StagePoint(staged++, l, r, top, bot);
             g.Crosses.Add(new SceneCross
             {
                 Kind = SceneKind.Entity,
@@ -1631,9 +1657,11 @@ public static class SceneProjector
                 // The emitter's spawned footprint is its area in world units squared (an entity's
                 // rendered area IS its mass), so size the marker off the spawn area, not the default 1.
                 Mass = em.Num("minarea") ?? em.Num("maxarea") ?? 1.0,
-                // The emitter's <angle> (plain degrees, exactly as the tile case reads it) is its turn;
-                // the inspector reads it back through Tp1Angle, so the projection must seed RotationDeg
-                // from it too — otherwise the sprite loads unrotated and only turns after a manual set.
+                // The emitter's <angle> is already a clockwise-on-screen turn, so it feeds through
+                // as authored (a tile's <angle> is the opposite sense — see the tile case below).
+                // The inspector reads it back through Tp1Angle, so the projection must seed
+                // RotationDeg from it too — otherwise the sprite loads unrotated and only turns
+                // after a manual set.
                 RotationDeg = em.Num("angle") ?? 0,
                 FlipX = em.Get("flipx") == "true", FlipY = em.Get("flipy") == "true", FlipBeforeRotate = true,
                 ZOrder = ZEntity(tileLayerCount, entIdx++),
@@ -1658,21 +1686,25 @@ public static class SceneProjector
                     g.Crosses.Add(new SceneCross
                     {
                         Kind = SceneKind.Deco, Label = nm, Layer = layerIdx, Source = new Tp1Handle(t1, tile),
-                        At = new PointD(l + (col + 0.5) * tw, -(bot + (row + 0.5) * th)),
+                        At = new PointD(l + (col + 0.5) * tw, top + (row + 0.5) * th),
                         SpriteName = nm.Length > 0 ? nm : null,
                         ColorRgba = TileRgba(tile),
                         Opacity = tile.Num("a") is double a0 && a0 < 1.0 ? a0 : null,
-                        RotationDeg = tile.Num("angle") ?? 0,
-                        // main.py blits every tile through get_tk_image(..., transpose_v=True): the source
-                        // cell is flipped top-bottom FIRST (aligning its pixel rows to the Y-up world),
-                        // THEN the author's flipx/flipy, THEN rotated clockwise. transpose_v and flipy are
-                        // both centre vertical mirrors, so they compose to FlipY = !flipy; the clockwise
-                        // turn is WPF's positive Rotate on the y-down canvas, so the raw angle feeds through
-                        // unchanged. Skip the always-on mirror and the blit is a pure rotation, but the
-                        // game's is a reflection — curved elbows (traintrackscurve / roadsmallturn) then land
-                        // mirror-imaged, bending the wrong way. FlipBeforeRotate keeps the mirrors in the
-                        // PIL order (flip, then turn). Display-only; the source node bytes are untouched.
-                        FlipX = tile.Get("flipx") == "true", FlipY = tile.Get("flipy") != "true", FlipBeforeRotate = true,
+                        RotationDeg = -(tile.Num("angle") ?? 0),
+                        // The shipped levels prove the tile reading. city6 lays a road elbow
+                        // (roadsmallturn, whose artwork joins its RIGHT edge to its BOTTOM edge) at
+                        // row 14 col 9 with angle 270 and butts a vertical run of straights against
+                        // it at col 9 rows 15..21. The ONLY reading in which every arm meets a
+                        // matching neighbour is: row 0 is the TOP of the grid, the cell's bitmap is
+                        // blitted exactly as the file holds it, and <angle> turns it
+                        // counter-clockwise — hence the negated RotationDeg against this scene's
+                        // clockwise convention. (Row 0 at the bottom with every bitmap flipped
+                        // top-bottom and the angle clockwise connects equally well; that is the same
+                        // picture seen upside down, and is what the tk editor's transpose_v blit
+                        // draws.) So a plain tile is not mirrored at all: FlipY is the raw flipy
+                        // flag. FlipBeforeRotate applies the author's flipx / flipy before the turn.
+                        // Display-only; the source node bytes are untouched.
+                        FlipX = tile.Get("flipx") == "true", FlipY = tile.Get("flipy") == "true", FlipBeforeRotate = true,
                         DecoWorldW = tw, DecoWorldH = th,
                         ZOrder = ZDeco(layerIdx, i),
                     });
@@ -1698,10 +1730,10 @@ public static class SceneProjector
 
     private static PointD SideEdgePoint(Tp1Node em, double l, double r, double top, double bot)
     {
-        if (em.Child("left") is { } le) return new PointD(l, -EdgeMid(le));
-        if (em.Child("right") is { } ri) return new PointD(r, -EdgeMid(ri));
-        if (em.Child("top") is { } tp) return new PointD(EdgeMid(tp), -top);
-        if (em.Child("bottom") is { } bt) return new PointD(EdgeMid(bt), -bot);
+        if (em.Child("left") is { } le) return new PointD(l, EdgeMid(le));
+        if (em.Child("right") is { } ri) return new PointD(r, EdgeMid(ri));
+        if (em.Child("top") is { } tp) return new PointD(EdgeMid(tp), top);
+        if (em.Child("bottom") is { } bt) return new PointD(EdgeMid(bt), bot);
         return default;   // unreachable: an edge-less, position-less emitter is staged, not sent here
     }
 
@@ -1716,18 +1748,18 @@ public static class SceneProjector
     }
 
     // A tp1 drag: goo / spot / shot emitter move posx/posy; a pathfollow controller moves its
-    // whole pair chain. The scene is Y-down and the data Y-up, so the y delta is negated. The
-    // handle re-resolves to the live element each call, so a continuous drag stays correct even
-    // though every write rebuilds the node tree.
+    // whole pair chain. The data and the scene share one Y-DOWN sense, so the delta is passed
+    // straight through. The handle re-resolves to the live element each call, so a continuous
+    // drag stays correct even though every write rebuilds the node tree.
     private static bool MoveTp1(Tp1Handle th, double dx, double dy)
     {
         var node = th.Node;
         if (node is null) return false;
         switch (node.Tag)
         {
-            case "goo": return Tp1Edit.MoveGoo(node.Owner, dx, -dy);
-            case "emitter": return Tp1Edit.MoveEmitter(node, dx, -dy);
-            case "controller": return Tp1Edit.MovePath(node, dx, -dy);
+            case "goo": return Tp1Edit.MoveGoo(node.Owner, dx, dy);
+            case "emitter": return Tp1Edit.MoveEmitter(node, dx, dy);
+            case "controller": return Tp1Edit.MovePath(node, dx, dy);
             default: return false;
         }
     }
@@ -1743,8 +1775,8 @@ public static class SceneProjector
     {
         var n = th.Node;
         if (n is null) return null;
-        if (n.Tag == "goo") return new PointD(n.Num("x") ?? 0, -(n.Num("y") ?? 0));
-        if (n.Tag == "emitter" && n.Has("posx")) return new PointD(n.Num("posx") ?? 0, -(n.Num("posy") ?? 0));
+        if (n.Tag == "goo") return new PointD(n.Num("x") ?? 0, n.Num("y") ?? 0);
+        if (n.Tag == "emitter" && n.Has("posx")) return new PointD(n.Num("posx") ?? 0, n.Num("posy") ?? 0);
         return null;
     }
 
@@ -1752,8 +1784,8 @@ public static class SceneProjector
     {
         var n = th.Node;
         if (n is null) return false;
-        if (n.Tag == "goo") { Tp1Edit.SetNum(n, "x", x); Tp1Edit.SetNum(th.Node!, "y", -y); return true; }
-        if (n.Tag == "emitter" && n.Has("posx")) { Tp1Edit.SetNum(n, "posx", x); Tp1Edit.SetNum(th.Node!, "posy", -y); return true; }
+        if (n.Tag == "goo") { Tp1Edit.SetNum(n, "x", x); Tp1Edit.SetNum(th.Node!, "y", y); return true; }
+        if (n.Tag == "emitter" && n.Has("posx")) { Tp1Edit.SetNum(n, "posx", x); Tp1Edit.SetNum(th.Node!, "posy", y); return true; }
         return false;
     }
 
@@ -1763,15 +1795,20 @@ public static class SceneProjector
         _ => false,
     };
 
-    // A background tile's own turn, read as its degrees directly (the shipped field is already a
-    // plain angle, not a centidegree word). Null for anything without an <c>angle</c> attribute.
-    private static double? Tp1Angle(object? source) => Tp1El(source) is { } n && n.Has("angle") ? n.Num("angle") : null;
+    // A tp1 element's turn in the scene's clockwise-on-screen degrees. A background tile's
+    // authored <angle> turns the cell the other way (the shipped road / track networks pin it —
+    // see the tile blit note in ProjectTp1), an emitter's already matches, so only the tile case
+    // negates. Null for anything without an <c>angle</c> attribute.
+    private static bool Tp1AngleNegates(Tp1Node? n) => n?.Tag == "tile";
+
+    private static double? Tp1Angle(object? source) =>
+        Tp1El(source) is { } n && n.Has("angle") ? (Tp1AngleNegates(n) ? -1 : 1) * (n.Num("angle") ?? 0) : null;
 
     private static bool Tp1SetAngle(object? source, double deg)
     {
         var n = Tp1El(source);
         if (n is null || !n.Has("angle")) return false;
-        Tp1Edit.SetNum(n, "angle", deg);
+        Tp1Edit.SetNum(n, "angle", Tp1AngleNegates(n) ? -deg : deg);
         return true;
     }
 

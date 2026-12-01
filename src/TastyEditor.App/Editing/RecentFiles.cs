@@ -28,6 +28,16 @@ public sealed class RecentFiles
         set { if (_alwaysSprites == value) return; _alwaysSprites = value; Save(); }
     }
 
+    // R5 follow-on: whether the viewport draws the level-bounds frame. Same config, same single writer.
+    private bool _showBounds = true;
+
+    /// <summary>Show the current level's playfield-edges rectangle on the canvas. Persisted; on by default.</summary>
+    public bool ShowLevelBounds
+    {
+        get => _showBounds;
+        set { if (_showBounds == value) return; _showBounds = value; Save(); }
+    }
+
     // R3 theme choice + inspector collapse state live in the same file for the same reason: one
     // writer owns config.json. Both are read once on Load and written back on every Save.
     private bool _dark = true;
@@ -120,6 +130,9 @@ public sealed class RecentFiles
             if (doc.RootElement.TryGetProperty("alwaysSprites", out var av)
                 && (av.ValueKind == JsonValueKind.True || av.ValueKind == JsonValueKind.False))
                 _alwaysSprites = av.GetBoolean();
+            if (doc.RootElement.TryGetProperty("showBounds", out var bv)
+                && (bv.ValueKind == JsonValueKind.True || bv.ValueKind == JsonValueKind.False))
+                _showBounds = bv.GetBoolean();
             if (doc.RootElement.TryGetProperty("dark", out var dv)
                 && (dv.ValueKind == JsonValueKind.True || dv.ValueKind == JsonValueKind.False))
                 _dark = dv.GetBoolean();
@@ -174,6 +187,7 @@ public sealed class RecentFiles
                 foreach (var p in Paths) w.WriteStringValue(p);
                 w.WriteEndArray();
                 w.WriteBoolean("alwaysSprites", _alwaysSprites);
+                w.WriteBoolean("showBounds", _showBounds);
                 w.WriteBoolean("dark", _dark);
                 w.WriteBoolean("setupSeen", _setupSeen);
                 w.WritePropertyName("collapsed");

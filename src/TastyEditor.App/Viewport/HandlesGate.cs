@@ -5,8 +5,8 @@ using TastyEditor.Core.Render;
 namespace TastyEditor.App.Viewport;
 
 /// <summary>R2 gate (ROADMAP_RELEASE §3): prove the exact operations the viewport's transform
-/// handles commit — the rotate knob (the record's turn field), the uniform corner grip (a
-/// decoration's size knob, an entity's mass), the free-axis grip while Shift is held (the two
+/// handles commit — the rotate knob (the record's turn field), the uniform corner grip while Shift
+/// is held (a decoration's size knob, an entity's mass), the free-axis grip by default (the two
 /// dimension fields every decoration record stores), and the right-click vertex removal (a shape
 /// keeps at least three corners; a water box's corners are not free vertices). Each write must
 /// stay byte-localised to the touched record (I3), persist through a fresh read, keep the level
@@ -132,7 +132,7 @@ public static partial class Smoke
 
     // -------------------------------------------------------- size, uniform --
 
-    // The corner grip without Shift: the decoration's single size knob (aspect kept, the pair of
+    // The corner grip with Shift held: the decoration's single size knob (aspect kept, the pair of
     // dimension ints moves together, so <= 8 bytes), and an entity's grip lands on mass (the one
     // field its drawn size comes from).
     private static void UniformSizeProof(string game, string level, Action<string> Emit, Action<bool, string> Check)
@@ -191,8 +191,8 @@ public static partial class Smoke
 
     // ----------------------------------------------------------- free axes --
 
-    // The Shift-drag grip: both dimension fields move independently. This is exposed only because
-    // every decoration record genuinely stores the pair; the write is still two fixed ints.
+    // The grip's default drag (no Shift): both dimension fields move independently. This is exposed
+    // because every decoration record genuinely stores the pair; the write is still two fixed ints.
     private static void FreeAxesProof(string game, string level, Action<string> Emit, Action<bool, string> Check)
     {
         var doc = LevelLoader.Load(level);
@@ -224,6 +224,20 @@ public static partial class Smoke
         bool revert = doc.Encode().AsSpan().SequenceEqual(orig);
         Check(wrote && persists && diff is > 0 and <= 8 && stable && revert,
             $"{game} deco free axes: w x1.2 h x0.85 bytes={diff} persists=({got?.W.ToString("0.###")},{got?.H.ToString("0.###")}) stable={stable} revert={revert}");
+
+        // The inspector's separate "size w × h" boxes commit through the same pair write via the
+        // unified keys: changing one axis must land while the other stays exactly where it is.
+        var dec = NthDecoAny(doc.Profile.Decode(orig), idx);   // pristine dims, independent of src
+        if (SceneProjector.FieldGet(dec, "dsizew") is double kw && SceneProjector.FieldGet(dec, "dsizeh") is double kh)
+        {
+            bool ok = SceneProjector.FieldSet(dec, "dsizeh", kh * 1.5)
+                && SceneProjector.FieldDecoAxes(dec) is (double aw, double ah)
+                && Math.Abs(aw - kw) < 1e-6 && Math.Abs(ah - kh * 1.5) < 0.02;
+            SceneProjector.FieldSetDecoAxes(dec, kw, kh);
+            Check(ok && doc.Encode().AsSpan().SequenceEqual(orig),
+                $"{game} deco axis key dsizeh: solo write kept w, landed h, restored bytes");
+        }
+        else Check(false, $"{game}: facade does not read the dsizew / dsizeh keys");
     }
 
     // ------------------------------------------------------ vertex removal --

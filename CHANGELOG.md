@@ -2,6 +2,46 @@
 
 All notable changes to TastyEdit are documented here. The newest release is at the top.
 
+## 1.1.0 — 1 December 2026
+
+Working with more than one object at a time, and a run of the things people bumped into once they started
+editing in earnest. Saving is unchanged — a level you open and save without touching still comes out
+byte-for-byte the same.
+
+### New in this version
+
+- **Select many objects at once.** Drag a box across empty canvas to rubber-band a group, or Ctrl-click to
+  add or drop individual ones. Then move the whole set by dragging any selected object, and run delete,
+  duplicate, copy / paste and move-to-layer over everything you've chosen instead of one at a time. The
+  inspector shows a group card: how many are selected, a per-kind breakdown, and an honest count of any the
+  editor can't move yet. Moving a group is safe in the games that store positions as a chain — the objects
+  you didn't select never shift out of the way.
+- **Panning moved** to free up the left button for that selection box: drag with the **middle** mouse
+  button, or hold **space** and drag, to move the view.
+- **The stacked sub-areas inside a file are called layers** everywhere, not levels, so it's clear which word
+  means the file and which means the sub-area. The layers panel gained one checkbox to hide every layer at
+  once, so you can work on a single layer alone and bring all the others straight back.
+- **Tasty Planet 1 levels draw the right way up.** They were being shown upside down compared to the game —
+  both in the main view and in the background tilemap painter; both now match what the game renders.
+- **Level size is editable, and now visible.** A stage's playfield bounds live in its own sidecar `.xml`
+  file; you can now change them from the multilevel panel, and the level is outlined on the canvas with an
+  amber frame so you can see how big it is while you work. **View ▸ Show level bounds** turns that frame on
+  or off and remembers your choice. The multilevel list also shows its column headings now, and its edge
+  boxes fill in as soon as you open it.
+- **Decorations resize on each axis.** The `.bin` games store a decoration's width and height separately, and
+  the editor now lets you use that: the inspector has a **size w × h** pair, and dragging a corner grip
+  stretches one direction freely — hold **Shift** to keep the picture's original proportions instead. An
+  entity's size still comes from its single mass value, so it scales uniformly, exactly as the game draws it.
+
+### How it's checked
+
+Every change above is re-verified by the editor's own headless gates — all sixteen green, including two added
+for this release: a `multisel` gate that proves a group drag lands every selected object on the delta and
+moves nothing that wasn't selected, and a `shellbounds` gate for reading and writing a stage's bound box.
+Untouched levels still round-trip byte-identically. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
+---
+
 ## 1.0.1 — 27 November 2026
 
 A display fix, found the moment somebody opened `sink1b`. Nothing about saving changed.

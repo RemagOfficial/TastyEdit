@@ -28,6 +28,20 @@ public sealed class EditClipboard
     internal int RecXyLocal = -1;        // f4/f5 entity: x/y int offset within the record span
 }
 
+/// <summary>Several <see cref="EditClipboard"/> entries captured from one selection, copied together
+/// by <see cref="EditOps.CopyAll"/> and replayed by <see cref="EditOps.PasteAll"/>. It is
+/// deliberately a list of the existing single-record clips rather than a new format: every
+/// family-specific payload clone, chain re-anchor and sprite materialisation stays exactly where it
+/// was, and a set pastes as N independent pastes. Because each entry remembers its own source
+/// absolute, pasting a whole set lands every copy at <em>its</em> source plus
+/// <see cref="EditOps.DupOffset"/>, which preserves the group's relative arrangement instead of
+/// piling the copies onto one point.</summary>
+public sealed class EditClipboardSet
+{
+    public string Family = "";           // tp2 / tb / f4 / f5 (paste refuses a mismatch)
+    public List<EditClipboard> Entries = new();
+}
+
 /// <summary>Scene-graph object mutations — duplicate / delete / copy / paste — for every
 /// supported level family, each routed through the exact re-encode contract that family's codec
 /// offers (the same contract the sprite-reassignment edits in <see cref="TbEdit"/>,
@@ -98,18 +112,7 @@ public static class EditOps
         _ => null,
     };
 
-    public static EditResult Paste(object? model, EditClipboard? clip)
-    {
-        if (clip is null || model is null) return EditResult.NothingSelected;
-        if (FamilyOf(model) != clip.Family) return EditResult.NotSupported;
-        return clip.Family switch
-        {
-            "tp2" => Tp2Paste((Tp2Level)model, clip),
-            "tb" => TbPaste((TbLevel)model, clip),
-            "f4" or "f5" => ElemPaste((ElementLevel)model, clip),
-            _ => EditResult.NotSupported,
-        };
-    }
+    public static EditResult Paste(object? model, EditClipboard? clip) => Paste(model, clip, out _);
 
     /// <summary>Paste a clipboard into an explicit layer (or the copy's own layer when
     /// <paramref name="targetLayer"/> is null). The position re-anchor still resolves against the
@@ -135,6 +138,193 @@ public static class EditOps
         var pasted = Paste(model, clip, targetLayer);
         if (pasted != EditResult.Done) return pasted;
         return Delete(model, source);
+    }
+
+    // ============================================================ MULTI-SELECT ==
+    //
+    // Batch siblings of the five commands above for 1.1.0's selection set. Nothing here re-implements
+    // a byte path: every op loops the proven single-record method, so a group delete touches the same
+    // bytes a per-object delete does. Two orderings matter and they are opposites, which is why they
+    // live beside the code that pays for them rather than in the caller:
+    //
+    //   • a group MOVE walks each delta chain ASCENDING (GroupEdit) because a moved record absorbs
+    //     the compensation its predecessor's write paid it,
+    //   • a batch DELETE walks each chain DESCENDING because a raw-span handle carries a baked
+    //     RecIndex that every removal above it shifts, and a stale index deletes a neighbour.
+    //
+    // Members are de-duplicated by identity first (one record can project as several primitives, so a
+    // marquee over a wall yields the same TbWall a second time), which also keeps one undo step per
+    // gesture: the shell commits once after the whole batch.
+
+    /// <summary>Delete every selected record, each chain walked from its tail so the earlier handles
+    /// stay valid, and return how many records actually went (a kind with no delete path is skipped).
+    /// The caller re-projects once for the lot.</summary>
+    public static int DeleteAll(object? model, IReadOnlyList<object?> sources)
+    {
+        if (model is null) return 0;
+        var members = Members(model, sources);
+        if (members.Count == 0) return 0;
+
+        int n = 0;
+        foreach (var grp in members.GroupBy(m => GroupEdit.Slot(model, m).Bucket))
+            foreach (var m in grp.OrderByDescending(m => GroupEdit.Slot(model, m).Index))
+                if (Delete(model, m) == EditResult.Done) n++;
+        return n;
+    }
+
+    /// <summary>Copy the whole selection into one set. Returns null when nothing in it has a
+    /// byte-faithful copy path (a tp1 element, or a kind the family does not clone) so the shell can
+    /// report the same honest "unsupported" line a single object gets.</summary>
+    public static EditClipboardSet? CopyAll(object? model, IReadOnlyList<object?> sources)
+    {
+        if (model is null) return null;
+        string fam = FamilyOf(model);
+        if (fam.Length == 0) return null;
+
+        var set = new EditClipboardSet { Family = fam };
+        foreach (var s in Members(model, sources))
+        {
+            var clip = Copy(model, s);
+            if (clip is not null && clip.Family == fam) set.Entries.Add(clip);
+        }
+        return set.Entries.Count > 0 ? set : null;
+    }
+
+    /// <summary>Paste every entry of a set. <paramref name="created"/> comes back with one selection-
+    /// member per landed copy — the model's own record object for the typed families, a fresh
+    /// <see cref="DecoEditHandle"/> / <see cref="EntityEditHandle"/> / <see cref="ElemShapeEdit"/>
+    /// for the raw-span ones — so the shell can move the selection onto the copies. Returns Done when
+    /// at least one entry landed (partial on purpose: an unsupported member of an otherwise-good group
+    /// must not veto the rest).</summary>
+    public static EditResult PasteAll(object? model, EditClipboardSet? set, out List<object?> created)
+    {
+        created = new List<object?>();
+        if (model is null || set is null || set.Entries.Count == 0) return EditResult.NothingSelected;
+        if (FamilyOf(model) != set.Family) return EditResult.NotSupported;
+        foreach (var clip in set.Entries)
+            if (Paste(model, clip, out var key) == EditResult.Done) created.Add(key);
+        return created.Count > 0 ? EditResult.Done : EditResult.NotSupported;
+    }
+
+    /// <summary>Duplicate the whole selection: one copy pass, one paste pass. Each copy is anchored
+    /// against its own source absolute, so the group keeps its shape and the batch lands
+    /// <see cref="DupOffset"/> away from the originals — no extra per-member shift is applied (that
+    /// would double it).</summary>
+    public static EditResult DuplicateAll(object? model, IReadOnlyList<object?> sources, out List<object?> created)
+    {
+        created = new List<object?>();
+        return PasteAll(model, CopyAll(model, sources), out created);
+    }
+
+    /// <summary>Relocate every movable-by-copy member to another level. Copies are captured up front,
+    /// pasted into the target first (an append never shifts a source index), and only the originals
+    /// whose copy actually landed are deleted, in descending chain order.</summary>
+    public static int MoveToLayerAll(object? model, IReadOnlyList<object?> sources, int targetLayer)
+    {
+        if (model is null) return 0;
+        string fam = FamilyOf(model);
+        if (fam.Length == 0) return 0;
+
+        var moved = new List<object>();
+        var past = new List<object>();
+        foreach (var s in Members(model, sources))
+        {
+            var clip = Copy(model, s);
+            if (clip is null || clip.Family != fam || clip.Layer == targetLayer) continue;
+            moved.Add(s);
+            // The clip still names its ORIGINAL layer, so the paste must be routed through the
+            // target-layer overload exactly as the single-record MoveToLayer does — pasting it plain
+            // would drop the copy back where it came from and then delete the original.
+            if (Paste(model, clip, targetLayer) == EditResult.Done) past.Add(s);
+        }
+        if (past.Count == 0) return 0;
+        return DeleteAll(model, past);
+    }
+
+    /// <summary>The selection's distinct records, in the caller's order, keyed by
+    /// <see cref="GroupEdit.KeyOf"/> so the same record reached through two primitives (a wall's two
+    /// shapes, a water rect plus its cross) is edited once.</summary>
+    private static List<object> Members(object? model, IReadOnlyList<object?> sources)
+    {
+        var list = new List<object>();
+        if (model is null) return list;
+        var seen = new HashSet<object>();
+        foreach (var s in sources)
+        {
+            if (s is null) continue;
+            var k = GroupEdit.KeyOf(s);
+            if (k is null || !seen.Add(k)) continue;
+            list.Add(s);
+        }
+        return list;
+    }
+
+    /// <summary>Paste and hand back what landed, so a batch duplicate can select its own copies and a
+    /// gate can prove the write was localised. The single-argument overloads delegate here.</summary>
+    public static EditResult Paste(object? model, EditClipboard? clip, out object? created)
+    {
+        created = null;
+        if (clip is null || model is null) return EditResult.NothingSelected;
+        if (FamilyOf(model) != clip.Family) return EditResult.NotSupported;
+        var r = clip.Family switch
+        {
+            "tp2" => Tp2Paste((Tp2Level)model, clip),
+            "tb" => TbPaste((TbLevel)model, clip),
+            "f4" or "f5" => ElemPaste((ElementLevel)model, clip),
+            _ => EditResult.NotSupported,
+        };
+        if (r == EditResult.Done) created = PasteTail(model, clip);
+        return r;
+    }
+
+    /// <summary>The record a successful paste appended to: every family's paste adds exactly one entry
+    /// at the end of the list or section named by the clipboard, so the tail <em>is</em> the copy. Read
+    /// back rather than returned from the paste itself to keep those private paths untouched.</summary>
+    private static object? PasteTail(object model, EditClipboard clip)
+    {
+        switch (model)
+        {
+            case Tp2Level tp when tp.Layers.Count > 0:
+            {
+                var layer = tp.Layers[Math.Clamp(clip.Layer, 0, tp.Layers.Count - 1)];
+                return clip.Kind switch
+                {
+                    "wall" => layer.Walls.Count > 0 ? layer.Walls[^1] : null,
+                    "entity" => layer.Entities.Count > 0 ? layer.Entities[^1] : null,
+                    "deco" => layer.Decos.Count > 0 ? layer.Decos[^1] : null,
+                    _ => null,
+                };
+            }
+            case TbLevel tb when tb.Layers.Count > 0:
+            {
+                var layer = tb.Layers[Math.Clamp(clip.Layer, 0, tb.Layers.Count - 1)];
+                return clip.Kind switch
+                {
+                    "wall" => layer.Walls.Count > 0 ? layer.Walls[^1] : null,
+                    "area" => layer.Areas.Count > 0 ? layer.Areas[^1] : null,
+                    "water" => layer.Waters.Count > 0 ? layer.Waters[^1] : null,
+                    "entity" => layer.Entities.Count > 0 ? layer.Entities[^1] : null,
+                    "deco" => layer.Decos.Count > 0 ? layer.Decos[^1] : null,
+                    _ => null,
+                };
+            }
+            case ElementLevel el when el.Layers.Count > 0:
+            {
+                var secs = el.Layers[Math.Clamp(clip.Layer, 0, el.Layers.Count - 1)];
+                if (clip.SectionIndex < 0 || clip.SectionIndex >= secs.Count) return null;
+                var sec = secs[clip.SectionIndex];
+                return clip.Kind switch
+                {
+                    "wall" => SceneProjector.BuildShapeEdit(sec, sec.Records.Count - 1, true),
+                    "area" => SceneProjector.BuildShapeEdit(sec, sec.Records.Count - 1, false),
+                    "deco" when !sec.Opaque && sec.Records.Count > 0 => new DecoEditHandle(el, sec, sec.Records.Count - 1),
+                    "entity" when sec.Opaque && sec.Count > 0 => new EntityEditHandle(el, sec, sec.Count - 1),
+                    _ => null,
+                };
+            }
+            default:
+                return null;
+        }
     }
 
     private static string FamilyOf(object model) => model switch

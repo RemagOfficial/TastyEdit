@@ -4,6 +4,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Shapes;
 
 namespace TastyEditor.App;
 
@@ -53,6 +54,9 @@ internal static class Theme
     public static bool IsDark { get; private set; } = true;
 
     private static SolidColorBrush B(Color c) { var b = new SolidColorBrush(c); b.Freeze(); return b; }
+
+    /// <summary>A palette colour as a translucent wash over whatever is behind it.</summary>
+    private static Color Tint(Color c, byte a) => Color.FromArgb(a, c.R, c.G, c.B);
 
     // Live brush getters for one-off construction (start screen, viewport). These bake the current
     // value; hand-built chrome that must follow a runtime toggle uses Ref(...) instead.
@@ -383,16 +387,113 @@ internal static class Theme
         return s;
     }
 
+    // The check box glyph was the one control left on its platform template: a bevelled white square
+    // with a mini black tick, which sat on the dark card like a screenshot from another app, and a
+    // three-state box whose indeterminate dot was nearly invisible - the exact state the layer dock's
+    // master checkbox lives in. So the glyph is drawn from the palette: a rounded square outlined like a
+    // field, filled with the accent and carrying a white tick when checked, and filled softly with an
+    // accent bar when indeterminate, which reads as "partly on" instead of "on". The whole row lights up
+    // on hover so a check box is visibly a target, not a decoration.
     private static Style CheckBoxStyle()
     {
+        var bd = Named(El(typeof(Border)), "bd");
+        bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
+        bd.SetValue(Border.BackgroundProperty, Brushes.Transparent);
+        bd.SetValue(Border.PaddingProperty, new Thickness(3, 1, 7, 1));
+        bd.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+
+        var row = El(typeof(DockPanel));
+        row.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+
+        var box = Named(El(typeof(Border)), "box");
+        box.SetValue(FrameworkElement.WidthProperty, 15.0);
+        box.SetValue(FrameworkElement.HeightProperty, 15.0);
+        box.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 7, 0));
+        box.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        box.SetValue(FrameworkElement.SnapsToDevicePixelsProperty, true);
+        box.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
+        box.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+        box.SetValue(Border.BackgroundProperty, B(Pal.Field));
+        box.SetValue(Border.BorderBrushProperty, B(Pal.BorderStrong));
+
+        // Both marks live inside the box and only one is ever shown; Stretch stays off so the pen
+        // keeps its declared thickness instead of being scaled with the geometry.
+        var glyph = El(typeof(Grid));
+
+        var tick = Named(El(typeof(Path)), "tick");
+        tick.SetValue(Path.DataProperty, Geometry.Parse("M 3.1,7.9 L 6.3,11.1 L 11.9,4.6"));
+        tick.SetValue(Shape.StrokeProperty, Brushes.White);
+        tick.SetValue(Shape.StrokeThicknessProperty, 1.8);
+        tick.SetValue(Shape.StrokeStartLineCapProperty, PenLineCap.Round);
+        tick.SetValue(Shape.StrokeEndLineCapProperty, PenLineCap.Round);
+        tick.SetValue(Shape.StrokeLineJoinProperty, PenLineJoin.Round);
+        tick.SetValue(Shape.StretchProperty, Stretch.None);
+        tick.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        tick.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        tick.SetValue(UIElement.VisibilityProperty, Visibility.Collapsed);
+        glyph.AppendChild(tick);
+
+        var bar = Named(El(typeof(Border)), "bar");
+        bar.SetValue(FrameworkElement.WidthProperty, 7.0);
+        bar.SetValue(FrameworkElement.HeightProperty, 2.5);
+        bar.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        bar.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        bar.SetValue(Border.CornerRadiusProperty, new CornerRadius(1));
+        bar.SetValue(Border.BackgroundProperty, B(Pal.Accent));
+        bar.SetValue(UIElement.VisibilityProperty, Visibility.Collapsed);
+        glyph.AppendChild(bar);
+
+        box.AppendChild(glyph);
+        row.AppendChild(box);
+
+        var cp = El(typeof(ContentPresenter));
+        cp.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        cp.SetValue(ContentPresenter.RecognizesAccessKeyProperty, true);
+        row.AppendChild(cp);
+        bd.AppendChild(row);
+
+        var tpl = new ControlTemplate(typeof(CheckBox)) { VisualTree = bd };
+
+        var over = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+        over.Setters.Add(new Setter(Border.BackgroundProperty, B(Pal.Hover), "bd"));
+        over.Setters.Add(new Setter(Border.BorderBrushProperty, B(Pal.Accent), "box"));
+        tpl.Triggers.Add(over);
+
+        // Added after the hover trigger so a ticked box keeps the accent fill rather than flipping back.
+        var on = new Trigger { Property = ToggleButton.IsCheckedProperty, Value = true };
+        on.Setters.Add(new Setter(Border.BackgroundProperty, B(Pal.Accent), "box"));
+        on.Setters.Add(new Setter(Border.BorderBrushProperty, B(Pal.Accent), "box"));
+        on.Setters.Add(new Setter(UIElement.VisibilityProperty, Visibility.Visible, "tick"));
+        tpl.Triggers.Add(on);
+
+        // Indeterminate is the null of a bool?, not a third enum value - and an explicit null here is
+        // what WPF compares, so the empty state stays empty instead of matching the property default.
+        // The fill is a stronger accent wash than AccentSoft (which is tuned for button presses): at
+        // 43% the box clearly reads as "partly filled", which is the whole point of the master check.
+        var mixed = new Trigger { Property = ToggleButton.IsCheckedProperty, Value = null };
+        mixed.Setters.Add(new Setter(Border.BackgroundProperty, B(Tint(Pal.Accent, 110)), "box"));
+        mixed.Setters.Add(new Setter(Border.BorderBrushProperty, B(Pal.Accent), "box"));
+        mixed.Setters.Add(new Setter(UIElement.VisibilityProperty, Visibility.Visible, "bar"));
+        tpl.Triggers.Add(mixed);
+
+        var off = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
+        off.Setters.Add(new Setter(UIElement.OpacityProperty, 0.45, "bd"));
+        tpl.Triggers.Add(off);
+
         var s = S<CheckBox>();
         Set(s, Control.ForegroundProperty, B(Pal.Text));
         Set(s, Control.FontSizeProperty, FontBody);
+        Set(s, FrameworkElement.CursorProperty, Cursors.Hand);
+        Set(s, Control.TemplateProperty, tpl);
+        // No FocusVisualStyle override: WPF's own dotted rectangle is the keyboard cue, and it only
+        // appears after a key press. A hand-built ring was tried and could not be provoked into
+        // showing through the test harness, which is worse than the default - it would have silently
+        // removed the only keyboard focus indicator a check box has.
         return s;
     }
 
     /// <summary>Theme a ListView/GridView pair. The list surface follows the palette by key so it
-    /// stops rendering on the platform's white; the column headers get a dark template through
+    /// stops rendering on the platform's white; the column headers get a themed template through
     /// GridView.ColumnHeaderContainerStyle - the local hook that reliably reaches the auto-generated
     /// GridViewColumnHeader containers (an implicit style does not, exactly like the combo popup).
     /// The cells are TextBoxes and already pick up the dark field style.</summary>
@@ -402,6 +503,36 @@ internal static class Theme
         Ref(lv, Control.ForegroundProperty, KText);
         lv.BorderBrush = BorderBrush();
         gv.ColumnHeaderContainerStyle = GridViewColumnHeaderStyle();
+    }
+
+    // The column header's label is a ContentControl.Content string that a ContentPresenter would
+    // paint with the platform's own ink (a style-level Foreground never reaches generated text -
+    // the same precedence that defeated the combo rows), so the label is an explicit TextBlock with
+    // a LOCAL ink. Bound to "Content", not "Header": GridViewColumnHeader declares only Column and
+    // Role, the header text is copied onto the container by the row presenter, and Header is a
+    // property of GridViewColumn - binding "Header" here resolves to nothing and every column
+    // collapses to an empty bordered box.
+    private static Style GridViewColumnHeaderStyle()
+    {
+        var bd = El(typeof(Border));
+        bd.SetValue(Border.BackgroundProperty, B(Pal.SurfaceAlt));
+        bd.SetValue(Border.BorderBrushProperty, B(Pal.Border));
+        bd.SetValue(Border.BorderThicknessProperty, new Thickness(0, 0, 1, 1));
+        bd.SetValue(Border.PaddingProperty, new Thickness(6, 4, 6, 4));
+        var txt = Named(El(typeof(TextBlock)), "txt");
+        txt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding("Content")
+        { RelativeSource = System.Windows.Data.RelativeSource.TemplatedParent });
+        txt.SetValue(TextBlock.ForegroundProperty, B(Pal.Text));
+        txt.SetValue(TextBlock.FontSizeProperty, FontBody);
+        txt.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
+        txt.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        bd.AppendChild(txt);
+        var tpl = new ControlTemplate(typeof(GridViewColumnHeader)) { VisualTree = bd };
+        var s = new Style(typeof(GridViewColumnHeader));
+        Set(s, Control.TemplateProperty, tpl);
+        Set(s, Control.ForegroundProperty, B(Pal.Text));
+        Set(s, Control.FontSizeProperty, FontBody);
+        return s;
     }
 
     /// <summary>Theme a plain ListBox. Unlike the combo popup (platform-hosted, always light), the
@@ -438,27 +569,6 @@ internal static class Theme
         var s = new Style(typeof(ListBoxItem));
         Set(s, Control.FontSizeProperty, FontBody);
         Set(s, Control.TemplateProperty, tpl);
-        return s;
-    }
-
-    private static Style GridViewColumnHeaderStyle()
-    {
-        var bd = El(typeof(Border));
-        bd.SetValue(Border.BackgroundProperty, B(Pal.SurfaceAlt));
-        bd.SetValue(Border.BorderBrushProperty, B(Pal.Border));
-        bd.SetValue(Border.BorderThicknessProperty, new Thickness(0, 0, 1, 1));
-        bd.SetValue(Border.PaddingProperty, new Thickness(6, 4, 6, 4));
-        var cp = El(typeof(ContentPresenter));
-        cp.SetBinding(ContentPresenter.ContentProperty, new System.Windows.Data.Binding("Header")
-        { RelativeSource = System.Windows.Data.RelativeSource.TemplatedParent });
-        cp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
-        cp.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
-        bd.AppendChild(cp);
-        var tpl = new ControlTemplate(typeof(GridViewColumnHeader)) { VisualTree = bd };
-        var s = new Style(typeof(GridViewColumnHeader));
-        Set(s, Control.TemplateProperty, tpl);
-        Set(s, Control.ForegroundProperty, B(Pal.Text));
-        Set(s, Control.FontSizeProperty, FontBody);
         return s;
     }
 

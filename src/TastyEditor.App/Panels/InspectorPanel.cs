@@ -19,6 +19,7 @@ namespace TastyEditor.App.Panels;
 public sealed class InspectorPanel : StackPanel
 {
     private readonly TextBlock _info = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 6) };
+    private readonly Grid _posGrid = new();
     private readonly TextBox _x = new();
     private readonly TextBox _y = new();
     private readonly Button _apply = new() { Content = "Apply position", Margin = new Thickness(0, 6, 0, 0) };
@@ -48,6 +49,49 @@ public sealed class InspectorPanel : StackPanel
     private SceneCross? _flipBound;
 
     private SceneCross? _bound;
+
+    // ------------------------------------------------ 1.1.0 group card ----
+    //
+    // A multi-selection gets its own card instead of the per-object rows. The reason is not tidiness:
+    // every other lane in this panel writes to ONE bound record (_bound, _rotBound, _spriteBound,
+    // _boundWater…), so leaving them visible with six objects selected would let an Apply quietly edit
+    // whichever member happens to be the anchor. ShowGroup therefore collapses them all and offers only
+    // the operations that are defined over a set: move the group by a delta (never to an absolute — the
+    // members are at different positions), and the four bulk commands.
+    private readonly Border _groupBox = new()
+    {
+        Margin = new Thickness(0, 6, 0, 0),
+        BorderThickness = new Thickness(1),
+        BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(96, 165, 250)),
+        Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(32, 36, 44)),
+        Padding = new Thickness(6),
+        Visibility = Visibility.Collapsed,
+    };
+    private readonly TextBlock _groupInfo = new() { TextWrapping = TextWrapping.Wrap, FontWeight = FontWeights.SemiBold };
+    private readonly Grid _groupMoveGrid = new();
+    private readonly TextBox _gx = new();
+    private readonly TextBox _gy = new();
+    private readonly Button _groupApply = new() { Content = "Apply move", Margin = new Thickness(0, 6, 0, 0) };
+    private readonly StackPanel _groupButtons = new() { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
+    private readonly Button _groupCopy = new() { Content = "Copy", Margin = new Thickness(0, 0, 6, 0) };
+    private readonly Button _groupDup = new() { Content = "Duplicate", Margin = new Thickness(0, 0, 6, 0) };
+    private readonly Button _groupDel = new() { Content = "Delete", Margin = new Thickness(0, 0, 6, 0) };
+    private readonly ComboBox _groupLayer = new() { Margin = new Thickness(0, 8, 6, 0), MinWidth = 96 };
+    private readonly Button _groupMoveLayer = new() { Content = "Move to layer", Margin = new Thickness(0, 8, 0, 0) };
+    private readonly TextBlock _groupHint = new() { TextWrapping = TextWrapping.Wrap, Foreground = Theme.TextMutedBrush(), Margin = new Thickness(0, 6, 0, 0) };
+    private int _groupShown = -1;          // member count last rendered, so a drag's re-Show does not eat typed deltas
+    private List<string> _groupLayers = new();
+
+    /// <summary>Move every movable member of the selection by a world delta (the shell routes this to
+    /// <see cref="Viewport.ViewportHost.MoveSelectionBy"/>). Returns how many records actually moved.</summary>
+    public Func<double, double, int>? MoveGroupBy;
+    public Action? GroupCopy;
+    public Action? GroupDuplicate;
+    public Action? GroupDelete;
+    public Action<int>? GroupMoveToLayer;
+    /// <summary>Names for the group card's layer picker, index = target layer. The shell fills this
+    /// from the open document, so the panel stays out of the model.</summary>
+    public Func<List<string>>? GroupLayerNames;
 
     // Water field panel (slice 4). Built once per selected TbWater (never on every Show, so
     // OnEdited's re-Show cannot eat keystrokes); numeric edits commit on focus-loss/Enter.
@@ -314,7 +358,7 @@ public sealed class InspectorPanel : StackPanel
         Children.Add(new TextBlock { Text = "Inspector", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 4) });
         Children.Add(_info);
 
-        var grid = new Grid();
+        var grid = _posGrid;
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         AddRow(grid, 0, "X", _x);
@@ -322,6 +366,7 @@ public sealed class InspectorPanel : StackPanel
         Children.Add(grid);
 
         Children.Add(_apply);
+        Children.Add(BuildGroupCard());
 
         // Rotation row (hidden unless the selection is a rotatable decoration).
         _rotRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -469,6 +514,7 @@ public sealed class InspectorPanel : StackPanel
     public void Show(ISceneElem? sel)
     {
         _bound = null;
+        ManageGroup();
         if (sel is null)
         {
             _info.Text = "Nothing selected.";
@@ -486,7 +532,7 @@ public sealed class InspectorPanel : StackPanel
         }
 
         string label = string.IsNullOrEmpty(sel.Label) ? "" : $" “{sel.Label}”";
-        _info.Text = $"{UiText.Kind(sel.Kind)}{label}   ·   Level {sel.Layer + 1}   ·   #{sel.Id}";
+        _info.Text = $"{UiText.Kind(sel.Kind)}{label}   ·   {UiText.Layer(sel.Layer)}   ·   #{sel.Id}";
         ManageWater(sel);
         ManageSprite(sel);
         ManageRotation(sel);
@@ -540,6 +586,147 @@ public sealed class InspectorPanel : StackPanel
             ApplyPos?.Invoke(x, y);
         else
             _hint.Text = "X and Y must both be numbers.";
+    }
+
+    // ------------------------------------------------ 1.1.0 group card ----
+
+    /// <summary>Assemble the group card once; <see cref="ShowGroup"/> only fills it in.</summary>
+    private Border BuildGroupCard()
+    {
+        _groupMoveGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        _groupMoveGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        AddRow(_groupMoveGrid, 0, "Move by X", _gx);
+        AddRow(_groupMoveGrid, 1, "Move by Y", _gy);
+
+        _groupButtons.Children.Add(_groupCopy);
+        _groupButtons.Children.Add(_groupDup);
+        _groupButtons.Children.Add(_groupDel);
+        var moveRow = new StackPanel { Orientation = Orientation.Horizontal };
+        moveRow.Children.Add(_groupLayer);
+        moveRow.Children.Add(_groupMoveLayer);
+
+        var body = new StackPanel();
+        body.Children.Add(_groupInfo);
+        body.Children.Add(_groupMoveGrid);
+        body.Children.Add(_groupApply);
+        body.Children.Add(_groupButtons);
+        body.Children.Add(moveRow);
+        body.Children.Add(_groupHint);
+        _groupBox.Child = body;
+
+        _groupApply.Click += (_, _) => ApplyGroupMove();
+        _groupCopy.Click += (_, _) => GroupCopy?.Invoke();
+        _groupDup.Click += (_, _) => GroupDuplicate?.Invoke();
+        _groupDel.Click += (_, _) => GroupDelete?.Invoke();
+        _groupMoveLayer.Click += (_, _) =>
+        {
+            if (_groupLayer.SelectedIndex >= 0) GroupMoveToLayer?.Invoke(_groupLayer.SelectedIndex);
+        };
+        _groupLayer.SelectionChanged += (_, _) => _groupMoveLayer.IsEnabled = _groupLayer.SelectedIndex >= 0;
+        Theme.Ref(_groupInfo, TextBlock.ForegroundProperty, Theme.KText);
+        return _groupBox;
+    }
+
+    /// <summary>Show the group card for a multi-selection: the count and per-kind breakdown, a move-by
+    /// delta, and the bulk commands. Every single-object lane is collapsed first so no Apply can reach
+    /// the wrong record, and the hint names how many members the editor cannot move yet.
+    /// <paramref name="primary"/> is the member the viewport treats as the subject (the last one
+    /// grabbed), so the header above the card names a real object instead of keeping whatever the last
+    /// single selection left there — "Nothing selected." over a 171-object group reads like a bug.</summary>
+    public void ShowGroup(IReadOnlyList<ISceneElem> sel, ISceneElem? primary)
+    {
+        if (sel.Count < 2) { Show(sel.Count == 1 ? sel[0] : null); return; }
+
+        _bound = null;
+        ManageGroup(false);
+        _groupBox.Visibility = Visibility.Visible;
+
+        if (primary is not null)
+        {
+            string plabel = string.IsNullOrEmpty(primary.Label) ? "" : $" “{primary.Label}”";
+            _info.Text = $"{UiText.Kind(primary.Kind)}{plabel}   ·   {UiText.Layer(primary.Layer)}   ·   #{primary.Id}";
+        }
+        else _info.Text = "Nothing selected.";
+
+        var byKind = new List<(SceneKind Kind, int N)>();
+        int movable = 0, records = 0;
+        var seen = new HashSet<object>();
+        foreach (var e in sel)
+        {
+            int i = byKind.FindIndex(k => k.Kind == e.Kind);
+            if (i < 0) byKind.Add((e.Kind, 1)); else byKind[i] = (byKind[i].Kind, byKind[i].N + 1);
+            var src = Viewport.ViewportHost.SourceOf(e);
+            var key = TastyEditor.Core.Render.GroupEdit.KeyOf(src);
+            if (src is null || key is null || !seen.Add(key)) continue;
+            records++;
+            if (TastyEditor.Core.Render.GroupEdit.CanMove(src)) movable++;
+        }
+
+        var parts = new List<string>();
+        foreach (var (kind, n) in byKind) parts.Add($"{n} {UiText.KindPlural(kind, n)}");
+        // The count is the RECORD count, not the number of highlighted shapes: one wall drawn as three
+        // shapes is one object here, in the status line and in the menu, and it is one object to the
+        // bulk commands. Sharing UiText.KindPlural keeps the card and the status line from drifting.
+        _groupInfo.Text = $"{UiText.Counted(records, "object")} · {string.Join(", ", parts)}";
+
+        // The fields hold a DELTA, not a position: the members are nowhere near each other, so there is
+        // no absolute that means "move the group". Only cleared when the selection changes shape, so a
+        // viewport drag re-Showing the card cannot eat what the user is typing.
+        if (_groupShown != sel.Count) { _gx.Text = _gy.Text = ""; _groupShown = sel.Count; }
+        _groupApply.IsEnabled = MoveGroupBy is not null && movable > 0;
+        _groupCopy.IsEnabled = GroupCopy is not null;
+        _groupDup.IsEnabled = GroupDuplicate is not null;
+        _groupDel.IsEnabled = GroupDelete is not null;
+
+        var names = GroupLayerNames?.Invoke() ?? new List<string>();
+        if (!names.SequenceEqual(_groupLayers))
+        {
+            int keep = _groupLayer.SelectedIndex;
+            _groupLayers = names;
+            _groupLayer.Items.Clear();
+            foreach (var n in names) _groupLayer.Items.Add(new ComboBoxItem { Content = n });
+            if (keep >= 0 && keep < names.Count) _groupLayer.SelectedIndex = keep;
+        }
+        _groupMoveLayer.IsEnabled = GroupMoveToLayer is not null && _groupLayer.SelectedIndex >= 0;
+        _groupLayer.Visibility = names.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        _groupMoveLayer.Visibility = _groupLayer.Visibility;
+
+        int stuck = records - movable;
+        _groupHint.Text = (movable == 0
+                ? "None of these can be moved yet — this build has no safe write for their positions. "
+                : "Drag any one of them in the viewport to move the group, or type a delta here. ")
+            + (stuck > 0 ? $"{stuck} of the {records} objects here can't be moved yet. " : "")
+            + "Turning and resizing stay per-object: select one of them for those. " + UndoHint;
+    }
+
+    private void ApplyGroupMove()
+    {
+        if (!TryDelta(_gx.Text, out double dx)) { _groupHint.Text = "Move by X must be a number."; return; }
+        if (!TryDelta(_gy.Text, out double dy)) { _groupHint.Text = "Move by Y must be a number."; return; }
+        if (dx == 0 && dy == 0) return;
+        int n = MoveGroupBy?.Invoke(dx, dy) ?? 0;
+        _groupHint.Text = n > 0
+            ? $"Moved {n} object{(n == 1 ? "" : "s")}. " + UndoHint
+            : "None of these can be moved yet, so nothing moved. " + UndoHint;
+    }
+
+    // A blank delta box means "do not move on that axis", which is what makes "Move by X = 0, Y = 100"
+    // typeable without fighting the invariant parser.
+    private static bool TryDelta(string s, out double v)
+    {
+        if (string.IsNullOrWhiteSpace(s)) { v = 0; return true; }
+        return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out v);
+    }
+
+    /// <summary>Put the per-object rows back after a group card (the default), or hide them for one.</summary>
+    private void ManageGroup(bool restore = true)
+    {
+        _groupBox.Visibility = restore ? Visibility.Collapsed : Visibility.Visible;
+        _posGrid.Visibility = restore ? Visibility.Visible : Visibility.Collapsed;
+        _apply.Visibility = _posGrid.Visibility;
+        _next.Visibility = _posGrid.Visibility;
+        _hint.Visibility = _posGrid.Visibility;
+        if (restore) _groupShown = -1;
     }
 
     /// <summary>R1: the shared hint line for the geometry rows, in place of the old sentences that
@@ -945,8 +1132,10 @@ public sealed class InspectorPanel : StackPanel
         }
         else
         {
-            NumRow("dsize", "size \u00d7", ref row, isInt: false,
-                "Scales the picture: 1 shows it at the sprite's own size, 2 makes it twice as big.");
+            // The .bin families store a decoration's size as TWO independent dimension fields, so the
+            // panel exposes both axes (the old single "size \u00d7" row hid half of what the format holds;
+            // the viewport grips resize the same pair: a plain drag stretches freely, Shift keeps the shape).
+            DecoAxesRow(ref row);
             if (SceneProjector.SupportsDecoPriority(_boundTp2))
                 NumRow("dprio", "priority", ref row, isInt: true);
             ColorRow(ref row);
@@ -975,6 +1164,40 @@ public sealed class InspectorPanel : StackPanel
         _tp2Grid.Children.Add(tb);
         _tp2Ctl[key] = tb;
         row++;
+    }
+
+    /// <summary>Decoration size as the two independent axis scales the .bin format really stores
+    /// (dims width / dims height). Both boxes commit through the pair write, so changing one leaves
+    /// the other exactly as the record has it. 1 = the sprite's own size on that axis.</summary>
+    private void DecoAxesRow(ref int row)
+    {
+        const string hint = "How wide / tall the picture is drawn, relative to the sprite's own size: "
+            + "1 is its own size, 2 is twice as big. The two axes are separate in the file \u2014 you can "
+            + "stretch one without the other. On the canvas, dragging a corner grip stretches it "
+            + "freely, Shift-drag keeps the shape.";
+        Label("size w \u00d7 h", row, hint);
+        var pan = new StackPanel { Orientation = Orientation.Horizontal };
+        var tw = NewAxisBox("dsizew");
+        var th = NewAxisBox("dsizeh");
+        tw.LostFocus += (_, _) => CommitNum("dsizew", tw, isInt: false);
+        tw.KeyDown += (_, e) => { if (e.Key == Key.Enter) CommitNum("dsizew", tw, isInt: false); };
+        th.LostFocus += (_, _) => CommitNum("dsizeh", th, isInt: false);
+        th.KeyDown += (_, e) => { if (e.Key == Key.Enter) CommitNum("dsizeh", th, isInt: false); };
+        tw.ToolTip = hint; th.ToolTip = hint;
+        var sep = new TextBlock { Text = " \u00d7 ", VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Foreground = Theme.TextMutedBrush() };
+        pan.Children.Add(tw);
+        pan.Children.Add(sep);
+        pan.Children.Add(th);
+        Grid.SetRow(pan, row); Grid.SetColumn(pan, 1);
+        _tp2Grid.Children.Add(pan);
+        row++;
+    }
+
+    private TextBox NewAxisBox(string key)
+    {
+        var tb = new TextBox { Width = 54, Margin = new Thickness(0, 1, 0, 1), FontSize = 11 };
+        _tp2Ctl[key] = tb;
+        return tb;
     }
 
     private void BoolRow(string key, string label, ref int row, string? hint = null)
@@ -1066,7 +1289,8 @@ public sealed class InspectorPanel : StackPanel
         }
         else
         {
-            SetNum("dsize", SceneProjector.FieldGet(src, "dsize"), isInt: false);
+            SetNum("dsizew", SceneProjector.FieldDecoAxis(src, horizontal: true), isInt: false);
+            SetNum("dsizeh", SceneProjector.FieldDecoAxis(src, horizontal: false), isInt: false);
             SetNum("dprio", SceneProjector.FieldGet(src, "dprio"), isInt: true);
         }
         FillColor(src);

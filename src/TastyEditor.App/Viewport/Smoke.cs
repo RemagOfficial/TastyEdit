@@ -3474,6 +3474,14 @@ public static partial class Smoke
             // because their names share a prefix. It renders through the real SpriteSource, so it catches
             // the 1.0.0 fishbowl class of bug rather than re-reading the resolver's own flags.
             ("rigfall", RigFallProbe),
+            // R9: the 1.1.0 selection set. A group move/delete/duplicate must land every member where the
+            // user aimed it with no other record in the level shifting — the assertion that catches a delta
+            // chain written in the wrong order, which a byte diff cannot see.
+            ("multisel", MultiSelCheck),
+            // R5 follow-on: the multilevel panel's Level bounds writer. A stage's size lives in its own
+            // sidecar .xml shell, so this proves LevelShell round-trips byte-identical when untouched and
+            // edits only the four edge attributes when grown. Temp copies only, never a game file.
+            ("shellbounds", ShellBoundsCheck),
         };
 
         var real = Console.Out;

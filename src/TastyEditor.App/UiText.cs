@@ -53,6 +53,38 @@ internal static class UiText
         _ => "Object",
     };
 
+    /// <summary>The kind word lower-case and pluralised the way the word actually pluralises, so a
+    /// group line reads "4 entities" and never "4 entitys". Water is a mass noun ("6 water"), which is
+    /// why this is a rule and not a suffix. The group card and the status line both come through here
+    /// so the two can never disagree.</summary>
+    public static string KindPlural(SceneKind k, int n)
+    {
+        var s = Kind(k).ToLowerInvariant();
+        if (n <= 1) return s;
+        if (s == "water") return s;
+        if (s.EndsWith("y", StringComparison.Ordinal)) return s[..^1] + "ies";
+        return s + "s";
+    }
+
+    /// <summary>"1 object" / "7 objects" — a lone marquee that happened to catch one record twice must
+    /// not announce a group.</summary>
+    public static string Counted(int n, string word) => n == 1 ? $"1 {word}" : $"{n} {word}s";
+
+    /// <summary>The user's word for one of the stacked sub-areas of an open file. The file itself is a
+    /// <b>level</b> (that is the word the games and the folders use) and its sections are
+    /// <b>layers</b>; before this rule both were called "level", so "move it to level 2" read as
+    /// "move it to another file". One helper, so the dock, the context menu, the group card and the
+    /// add-entity dialog can never name the same thing differently.</summary>
+    public static string Layer(int index) => $"Layer {index + 1}";
+
+    /// <summary>The whole picker list: index = the model's layer number.</summary>
+    public static List<string> LayerNames(int count)
+    {
+        var list = new List<string>(Math.Max(0, count));
+        for (int i = 0; i < count; i++) list.Add(Layer(i));
+        return list;
+    }
+
     /// <summary>One-line in-game meaning for the fields whose label is a engine attribute name the
     /// shipped data actually uses. Keys are matched case-insensitively against the field label, so a
     /// partial key covers the families that spell the same field slightly differently. Not a
@@ -66,6 +98,9 @@ internal static class UiText
         ("first", "Whether this object leads the group when several share the same movement."),
         ("persists", "Stays in the game when the level changes instead of respawning."),
         ("dsize", "Scales the picture: 1 is the sprite's own size."),
+        ("dsizew", "How wide the picture is drawn, relative to the sprite's own size. Separate from height in the file."),
+        ("dsizeh", "How tall the picture is drawn, relative to the sprite's own size. Separate from width in the file."),
+        ("size w \u00d7 h", "How wide / tall the picture is drawn, relative to the sprite's own size. The two axes are separate in the file \u2014 one can be stretched without the other."),
         // Movement block
         ("movedirection", "Turns this object into a mover: when on, the settings below say how it travels."),
         ("maxspeed", "Fastest it can go, in world units per second."),
@@ -79,22 +114,22 @@ internal static class UiText
         // Path follow block
         ("pathfollow", "When on, the object snaps to a path and travels along it. The settings below control the trip."),
         ("pathfol", "When on, the object snaps to a path and travels along it. The settings below control the trip."),
-        ("pathname", "Which path on this level to follow. The path must exist on the same level or the object does not move."),
+        ("pathname", "Which path on this layer to follow. The path must exist on the same layer or the object does not move."),
         ("loop", "Returns to the start and repeats when it reaches the end."),
         ("deleteatend", "Removes the object once it finishes the path."),
         ("type", "Still being identified from the game's code — how it selects between the modes the loader supports."),
         // Point list block
         ("pointlist", "When on, the object visits the listed points in order instead of following a path."),
-        ("pointlistname", "Which of the level's point lists to walk. The list must exist on the same level."),
+        ("pointlistname", "Which of the layer's point lists to walk. The list must exist on the same layer."),
         ("doatend", "What happens when it reaches the last point."),
         ("stoptimeateachpoint", "How long it pauses at each point, in seconds."),
         ("sequentialstartingpoint", "Which point in the list it starts from."),
         ("randomprioritizecloserelements", "Still being identified from the game's code — the exact effect is not confirmed."),
         ("considerdoneafterstucktime", "How long it may be stuck before the game treats it as finished."),
         // Random area block
-        ("randomarea", "When on, the object wanders inside one of the level's areas. The settings below say where and how fast."),
-        ("randarea", "When on, the object wanders inside one of the level's areas. The settings below say where and how fast."),
-        ("definedareaname", "Which of the level's defined areas it may wander in. The area must exist on the same level."),
+        ("randomarea", "When on, the object wanders inside one of the layer's areas. The settings below say where and how fast."),
+        ("randarea", "When on, the object wanders inside one of the layer's areas. The settings below say where and how fast."),
+        ("definedareaname", "Which of the layer's defined areas it may wander in. The area must exist on the same layer."),
         ("rpre", "Still being identified from the game's code — the exact effect is not confirmed."),
         // Emitter block
         ("entityemitter", "When on, this object is a spawner: it keeps producing other objects. The settings below control what comes out."),
@@ -117,7 +152,7 @@ internal static class UiText
         ("autolink", "Still being identified from the game's code — the exact effect is not confirmed."),
         ("scriptablename", "Name of the level script that decides what this spawner produces."),
         ("entitylink", "Links this object to another one by name; the pair then move or get eaten together."),
-        ("linked entity name", "The other object this one is linked to. It must be the exact name of an entity on the same level."),
+        ("linked entity name", "The other object this one is linked to. It must be the exact name of another entity, or the link does nothing."),
         ("indexedcellcolours", "When on, the object fades through a list of colours instead of using one flat colour."),
         ("colour count", "How many colours are in the fade list. Raising it adds entries at the end; lowering it removes them."),
         ("colour", "One colour in the fade list, as a red / green / blue / alpha channel. A higher value is stronger."),

@@ -10,10 +10,11 @@ using TastyEditor.App;
 namespace TastyEditor.App.Panels;
 
 /// <summary>One background tile cell as the tilemap window sees it: the sprite name plus the game's own
-/// placement transform, resolved the way <c>SceneProjector</c> reads a tile — <see cref="FlipX"/> is the
-/// raw <c>flipx</c> flag, <see cref="FlipY"/> is the always-on <c>transpose_v</c> mirror composed with
-/// <c>flipy</c> (so a plain tile is mirrored unless <c>flipy="true"</c>), and <see cref="Angle"/> is the
-/// raw <c>angle</c> in degrees. A blank cell reads name "null".</summary>
+/// placement transform, resolved exactly the way <c>SceneProjector</c> reads a tile — <see cref="FlipX"/>
+/// and <see cref="FlipY"/> are the raw <c>flipx</c> / <c>flipy</c> flags (a plain tile is drawn as its
+/// file holds it, not mirrored), and <see cref="Angle"/> is the turn in the scene's clockwise-on-screen
+/// degrees, which is the negated stored <c>angle</c> (a tile's authored angle turns the other way —
+/// see the tile blit note in <c>SceneProjector.ProjectTp1</c>). A blank cell reads name "null".</summary>
 public readonly record struct TileCell(string Name, bool FlipX, bool FlipY, double Angle);
 
 /// <summary>One background tile layer as the tilemap window sees it: its index, grid size, per-tile
@@ -290,11 +291,11 @@ public sealed class TilemapWindow : Window
 }
 
 /// <summary>A lightweight pan / zoom render surface for one tile layer, drawn like the main viewport:
-/// the tiles at their world aspect on an infinite canvas, vertically mirrored to match the game's
-/// <c>transpose_v</c> blit, over a checker that shows through blank cells. It owns navigation (wheel
-/// zoom-to-cursor, middle-drag pan) and hit-testing (a click anywhere over a cell — including a
-/// transparent part of its sprite — maps to that cell), and reports paints / erases by index so the
-/// window can route them to the host. It holds no model state itself.</summary>
+/// the tiles at their world aspect on an infinite canvas, each cell blitted as its sprite file holds
+/// it (plus the author's own flipx / flipy and turn), over a checker that shows through blank cells.
+/// It owns navigation (wheel zoom-to-cursor, middle-drag pan) and hit-testing (a click anywhere over
+/// a cell — including a transparent part of its sprite — maps to that cell), and reports paints
+/// and erases by index so the window can route them to the host. It holds no model state itself.</summary>
 public sealed class TileSurface : FrameworkElement
 {
     private const double MinScale = 0.02, MaxScale = 24;
@@ -385,10 +386,9 @@ public sealed class TileSurface : FrameworkElement
         int col = (int)Math.Floor((p.X - _origin.X) / CellW);
         int srow = (int)Math.Floor((p.Y - _origin.Y) / CellH);   // 0 = top of the view
         if (col < 0 || srow < 0 || col >= _wide || srow >= _high) return -1;
-        // The level lays row 0 at the BOTTOM (SceneProjector: At.Y = -(bot + (row+0.5)*th)), so the
-        // top screen row is the highest XML row. Map back to the stored (XML) row-major index.
-        int xmlRow = _high - 1 - srow;
-        return xmlRow * _wide + col;
+        // The level lays row 0 at the TOP (SceneProjector: At.Y = top + (row+0.5)*th), so the screen
+        // row and the stored XML row are the same row — the panel matches the viewport one for one.
+        return srow * _wide + col;
     }
 
     private void Stroke(Point p, bool erase)
@@ -504,10 +504,9 @@ public sealed class TileSurface : FrameworkElement
 
         for (int srow = r0; srow <= r1; srow++)
         {
-            // Lay the grid out the way the level does: XML row 0 sits at the BOTTOM, so the top
-            // screen row is the highest XML row (this vertical flip is also what made angled tiles
-            // read as mirrored while row 0 was drawn at the top).
-            int xmlRow = _high - 1 - srow;
+            // Lay the grid out the way the level does: XML row 0 is the TOP row, so the panel and the
+            // main viewport show the same cell in the same place.
+            int xmlRow = srow;
             double y = _origin.Y + srow * ch;
             for (int col = c0; col <= c1; col++)
             {
@@ -522,10 +521,11 @@ public sealed class TileSurface : FrameworkElement
 
                 var img = Thumb(nm);
                 if (img is null) continue;
-                // Match the game's blit (SceneProjector, FlipBeforeRotate): mirror the SOURCE cell about
-                // its own axes first (the always-on transpose_v plus any flipx), THEN rotate clockwise —
-                // a reflection conjugates a rotation, so this order (not rotate-then-mirror) is what the
-                // player sees. Build one matrix in local rect space: centre, flip, turn, un-centre, place.
+                // Match the viewport blit (SceneProjector, FlipBeforeRotate): apply the author's own
+                // flipx / flipy about the cell's axes FIRST, then turn by the scene angle. Nothing is
+                // pre-mirrored — a plain tile reads exactly as its file holds it, which is what keeps
+                // the shipped road / track elbows bending the way the game bends them. Build one matrix
+                // in local rect space: centre, flip, turn, un-centre, place.
                 double cx = cw / 2, cy = ch / 2;
                 var m = Matrix.Identity;
                 m.Translate(-cx, -cy);

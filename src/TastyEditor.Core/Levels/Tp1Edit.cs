@@ -5,7 +5,9 @@ namespace TastyEditor.Core.Levels;
 /// re-derives from its own bytes and nothing else moves. Scalars use <see cref="Tp1Codec.SetNum"/>
 /// / <see cref="Tp1Codec.SetAttr"/>; whole-object moves and structural add / remove batch their
 /// range edits or clone a same-file sibling so the new element matches the source's own
-/// indentation and tag style.</summary>
+/// indentation and tag style. Positions and angles here are the level's own stored numbers, which
+/// <see cref="Render.SceneProjector"/> reads without an axis flip, so a caller working in scene
+/// coordinates can pass them straight through.</summary>
 public static class Tp1Edit
 {
     // ---------------------------------------------------------------- move --
@@ -46,8 +48,8 @@ public static class Tp1Edit
 
     /// <summary>Move one endpoint of a <c>&lt;pair&gt;</c> segment (a path vertex drag): <paramref
     /// name="ep"/> 0 is the start (<c>x1</c>/<c>y1</c>), 1 the end (<c>x2</c>/<c>y2</c>). Both writes
-    /// land in a single batched edit so the record re-derives as one undo step. Reads data-space
-    /// coordinates (Y-up); the caller handles the scene flip. <paramref name="pair"/> must be live.</summary>
+    /// land in a single batched edit so the record re-derives as one undo step. Takes the stored
+    /// coordinates, which are the scene's. <paramref name="pair"/> must be live.</summary>
     public static void SetPairPoint(Tp1Node pair, int ep, double x, double y)
     {
         var edits = new List<(int Start, int Len, string Repl)>();

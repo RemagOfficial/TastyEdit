@@ -355,6 +355,23 @@ public sealed class App : Application
             Viewport.Smoke.HandlesCheck();
             return;
         }
+        // Headless R9 multi-selection proof: the batch lane the marquee drives (GroupEdit.Move, the *All
+        // commands) must land every member of a group on the requested delta while no other record in the
+        // level moves, keep a batch delete/duplicate/copy-paste localised, and reverse in one undo step.
+        // One sampled level per game. Read-only, no paths needed.
+        if (args.Length >= 1 && args[0] == "multisel")
+        {
+            Viewport.Smoke.MultiSelCheck();
+            return;
+        }
+        // Headless proof of the multilevel panel's Level bounds writer (LevelShell): a stage's playfield
+        // size lives in its own sidecar .xml shell, so this checks an untouched shell round-trips byte-
+        // identical and a grown write edits only the four edge attributes. Temp copies only, read-only.
+        if (args.Length >= 1 && args[0] == "shellbounds")
+        {
+            Viewport.Smoke.ShellBoundsCheck();
+            return;
+        }
         // Proof for the decoration render fix (S-D11): a deco is stretched to its record's world box
         // (dimensions/100, the same centiunits as its position) and tinted by the record colour. The
         // shipped levels and the atlas cells are the oracle. Read-only.
